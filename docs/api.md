@@ -50,7 +50,7 @@ An index has landmarks when its [region file](region.md#landmarks) has rules for
 
 | Field | Meaning |
 |---|---|
-| `name`, `class` | Name of the landmark, and its class from the region file |
+| `name`, `class` | Name of the landmark, and its class from the region file. The name is in the first of the `languages` of the region file, whatever `lang` asks for |
 | `distance_m` | Metres from the point to the centre of the landmark |
 | `dataset` | `osm`, or the name of the other source |
 

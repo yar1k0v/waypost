@@ -136,7 +136,7 @@ classes = [{ class = "hospital", match = 'hospital|clinic' }, { class = "fuel", 
 | `name` | yes | | Requests and answers use it. Not `all`, and without a comma. A name can come again with other rules, as `hospital` above |
 | `max_distance_km` | yes | | A landmark counts up to this distance. Over 0, at most 1 |
 | `osm` | no | | OSM tags as `key=value`. One of them is enough. Without it the class is for other sources only |
-| `osm_name` | no | `["name"]` | OSM tags with the name. The first one with a usable name counts. For each, the first of the `languages` is asked first (`name:en`, then `name`) |
+| `osm_name` | no | `["name"]` | OSM tags with the name: `name`, `name:<language>` or `brand`. The first one with a usable name counts. For each, the first of the `languages` is asked first (`name:en`, then `name`). Answers have only this name, whatever `lang` asks for |
 | `when_name` | no | | Regular expression that the name must match |
 | `generic` | no | | Regular expression for names that say only the class. Such a landmark counts only for points in its own village |
 | `add_word` | no | | `{ word, unless }`: puts `word` after a name that does not match `unless`. "Kandru" becomes "Kandru hospital" |

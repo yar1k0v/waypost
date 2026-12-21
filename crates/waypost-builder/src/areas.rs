@@ -299,7 +299,7 @@ pub fn parse_geometry(g: &Value) -> Option<(Vec<Vec<Point>>, f64)> {
 }
 
 /// Unsigned ring area in km², in a local frame at the ring's first vertex.
-fn ring_km2(pts: &[Point]) -> f64 {
+pub fn ring_km2(pts: &[Point]) -> f64 {
     let f = LocalFrame::new(pts[0]);
     let mut a2 = 0.0;
     let mut prev = f.xy(pts[0]);

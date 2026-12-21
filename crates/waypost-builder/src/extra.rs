@@ -283,18 +283,7 @@ fn usable(source: &Source, raw: &str) -> Option<String> {
 /// A name without its notes, such as `(CT)`, `(Part)` or `*`, and not in
 /// capitals only. `None` when fewer than two letters are left.
 pub fn clean(s: &str) -> Option<String> {
-    let mut s = s.trim();
-    loop {
-        let cut = match s.strip_suffix(')').and_then(|r| r.rfind('(')) {
-            Some(i) => &s[..i],
-            None => s,
-        };
-        let cut = cut.trim_end_matches('*').trim_end();
-        if cut == s {
-            break;
-        }
-        s = cut;
-    }
+    let s = without_notes(s);
     if s.chars().filter(|c| c.is_alphabetic()).count() < 2 {
         return None;
     }
@@ -316,6 +305,22 @@ pub fn clean(s: &str) -> Option<String> {
         }
     }
     Some(out)
+}
+
+/// A name without its notes at the end, such as `(CT)`, `(Part)` or `*`.
+pub fn without_notes(s: &str) -> &str {
+    let mut s = s.trim();
+    loop {
+        let cut = match s.strip_suffix(')').and_then(|r| r.rfind('(')) {
+            Some(i) => &s[..i],
+            None => s,
+        };
+        let cut = cut.trim_end_matches('*').trim_end();
+        if cut == s {
+            return s;
+        }
+        s = cut;
+    }
 }
 
 /// Douglas-Peucker on a closed ring. A ring that would collapse stays as it is.

@@ -17,8 +17,8 @@ use waypost_core::format::{
 use waypost_core::geo::{LocalFrame, Point};
 use waypost_core::model::{GENERAL_NAME, GridBuilder, GridSpec, Landmark, OSM, sec};
 
-use crate::areas::parse_geometry;
-use crate::extra::{Counts, clean, point, text};
+use crate::areas::{parse_geometry, ring_km2};
+use crate::extra::{Counts, clean, point, text, without_notes};
 use crate::region::{Origin, convert, label};
 use crate::sources::{Format, check_name};
 use crate::streets::centroid;
@@ -215,6 +215,11 @@ fn check(e: ClassEntry, language: Option<&String>) -> Result<Class> {
     }
     let mut osm_name = Vec::new();
     for key in e.osm_name.unwrap_or_else(|| vec!["name".into()]) {
+        ensure!(
+            key == "name" || key == "brand" || key.starts_with("name:"),
+            "osm_name: the region database holds objects by their name and brand, not by {key}. \
+             Use name, name:<language> or brand"
+        );
         osm_name.extend(language.map(|l| format!("{key}:{l}")));
         osm_name.push(key);
     }
@@ -299,8 +304,9 @@ impl Rules {
     fn name(&self, properties: &Value, keys: &[String]) -> Option<String> {
         let mut name = keys.iter().find_map(|k| {
             let raw = text(&properties[k])?;
-            let name = clean(&raw)?;
+            let raw = without_notes(&raw);
             let one_case = raw.to_lowercase() == raw || raw.to_uppercase() == raw;
+            let name = clean(raw)?;
             Some(if one_case { capitals(&name) } else { name })
         })?;
         for (find, to) in &self.rename {
@@ -323,7 +329,13 @@ impl Rules {
             c.takes(&name).then_some((i, name))
         })?;
         let g = &f["geometry"];
-        let pt = position(g).or_else(|| Some(centroid(&parse_geometry(g)?.0[0])))?;
+        let largest = |rings: Vec<Vec<Point>>| {
+            let ring = rings
+                .into_iter()
+                .max_by(|a, b| ring_km2(a).total_cmp(&ring_km2(b)));
+            ring.map(|r| centroid(&r))
+        };
+        let pt = position(g).or_else(|| largest(parse_geometry(g)?.0))?;
         Some(self.found(pt, name, class, OSM))
     }
 
@@ -367,15 +379,17 @@ fn position(g: &Value) -> Option<Point> {
         .flatten()
 }
 
-/// Each word with a capital: "St Mary's Clinic".
+/// Each word with a capital: "St Mary's Clinic". Only Latin, Greek, Cyrillic
+/// and Armenian letters change: Georgian, for one, has no capitals in names.
 fn capitals(name: &str) -> String {
+    let titled = |c: char| (c as u32) < 0x590 || (0x1E00..0x2000).contains(&(c as u32));
     let mut out = String::with_capacity(name.len());
     let mut start = true;
-    for c in name.to_lowercase().chars() {
-        if start {
-            out.extend(c.to_uppercase());
-        } else {
-            out.push(c);
+    for c in name.chars() {
+        match (titled(c), start) {
+            (false, _) => out.push(c),
+            (true, true) => out.extend(c.to_uppercase()),
+            (true, false) => out.extend(c.to_lowercase()),
         }
         start = !c.is_alphanumeric() && !"'’".contains(c);
     }
@@ -599,10 +613,21 @@ classes = [{ class = "hospital", match = 'hospital|clinic|care' }, { class = "fu
         assert_eq!(hospital("hospital"), is("Hospital", 1, true));
         for name in [
             "ST MARY'S CLINIC",
+            "ST MARY'S CLINIC (Part)",
             "st mary's clinic",
             "St Mary's Clinic (Part)",
         ] {
             assert_eq!(hospital(name), is("St Mary's Clinic", 1, false));
+        }
+        // Capitals only where a script has them in names.
+        for (name, to) in [
+            ("ЦЕНТРАЛЬНАЯ БОЛЬНИЦА", "Центральная Больница"),
+            ("центральная больница", "Центральная Больница"),
+            ("Центральная больница", "Центральная больница"),
+            ("ცენტრალური საავადმყოფო", "ცენტრალური საავადმყოფო"),
+            ("केंद्रीय अस्पताल", "केंद्रीय अस्पताल"),
+        ] {
+            assert_eq!(hospital(name), is(&format!("{to} hospital"), 1, false));
         }
         assert_eq!(hospital("Dr Example Hospital"), None);
         assert_eq!(
@@ -655,6 +680,14 @@ classes = [{ class = "hospital", match = 'hospital|clinic|care' }, { class = "fu
             rules.source_landmark(&f, &region.landmark_sources[0], 1),
             None
         );
+        // Of several outlines the largest counts.
+        let small = json!([[[20.0, 10.0], [20.01, 10.0], [20.01, 10.01], [20.0, 10.0]]]);
+        let f = json!({
+            "properties": f["properties"],
+            "geometry": { "type": "MultiPolygon", "coordinates": [small, [ring]] },
+        });
+        let l = rules.osm_landmark(&f).unwrap();
+        assert!(LocalFrame::new(centre).dist(l.pt) < 20.0, "{:?}", l.pt);
     }
 
     #[test]
@@ -668,6 +701,11 @@ classes = [{ class = "hospital", match = 'hospital|clinic|care' }, { class = "fu
         let name = "name = \"fuel\"";
         for (from, to, parts) in [
             ("osm_name", "osm_names", [fuel, "osm_names"]),
+            (
+                "[\"brand\", \"name\"]",
+                "[\"operator\"]",
+                [fuel, "not by operator"],
+            ),
             ("skip_names", "skip", [section, "skip"]),
             (km, "", [hospital, "max_distance_km"]),
             (km, "max_distance_km = 0\n", [hospital, "over 0"]),
