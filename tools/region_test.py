@@ -944,11 +944,11 @@ SCENARIOS = [
     ("FR-REG-5.1", rules_without_network),
     ("FR-REG-8.1", old_settings),
     ("FR-REG-9.1", show),
-    ("WP-25 landmarks", landmarks),
-    ("WP-25 rules", landmark_rules_without_network),
-    ("WP-25 mistakes", landmark_mistakes),
-    ("WP-25 broken source", broken_landmark_source),
-    ("WP-25 older database", older_database),
+    ("WP-25-landmarks", landmarks),
+    ("WP-25-rules", landmark_rules_without_network),
+    ("WP-25-mistakes", landmark_mistakes),
+    ("WP-25-broken-source", broken_landmark_source),
+    ("WP-25-older-database", older_database),
     # Last: it searches what all the scenarios left.
     ("NFR-REG-2", secrets_in_errors),
 ]
