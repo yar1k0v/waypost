@@ -24,10 +24,23 @@ Needs Docker.
 
 ```sh
 git clone https://github.com/yar1k0v/waypost && cd waypost
+cp region/example.toml region/region.toml
+```
+
+Choose your country on [download.geofabrik.de](https://download.geofabrik.de/) and set its address in `region/region.toml`. This example uses Switzerland:
+
+```toml
+languages = ["en", "fr"]
+
+[[osm]]
+url = "https://download.geofabrik.de/europe/switzerland-latest.osm.pbf"
+```
+
+```sh
 docker compose up -d
 ```
 
-The first run downloads Switzerland (550 MB), then builds the index in about 2 minutes. Later runs reuse it.
+The first run downloads the extract (Switzerland: 550 MB), then builds the index in about 2 minutes. Later runs reuse both.
 
 ```sh
 curl 'http://127.0.0.1:8088/v1/reverse?lat=46.9466&lon=7.4441&lang=en'
@@ -55,18 +68,13 @@ curl 'http://127.0.0.1:8088/v1/reverse?lat=46.9466&lon=7.4441&lang=en'
 
 With `lang=fr`, the same point answers `Berne`, `Quartier jaune` and `Suisse`.
 
-### Your countries
+### Your region
 
-Edit `waypost.env`, then run `docker compose up -d --force-recreate`. The index rebuilds by itself. The images stay as they are.
+- **Several countries:** one `[[osm]]` entry each. They go into one index.
+- **Gaps in OSM:** other sources can fill them, for example GeoNames places or postcodes, or a file of your own.
+- **After a change:** `docker compose up -d --force-recreate`. Only new sources are downloaded; a changed rule downloads nothing.
 
-```sh
-PBF_URLS=https://download.geofabrik.de/europe/austria-latest.osm.pbf https://download.geofabrik.de/europe/germany-latest.osm.pbf
-WAYPOST_LANGS=en,de
-```
-
-Other sources can fill gaps in OSM, for example GeoNames places or postcodes: set `SOURCES` to a settings file, see [docs/sources.md](docs/sources.md).
-
-Extracts: [download.geofabrik.de](https://download.geofabrik.de/). All settings: [docs/operations.md](docs/operations.md#run-with-docker-compose).
+The guide for any region, with all keys: [docs/region.md](docs/region.md). Other settings: [docs/operations.md](docs/operations.md#run-with-docker-compose).
 
 ## How it works
 
@@ -106,11 +114,11 @@ cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo test
 |---|---|
 | `crates/waypost-core` | Index format, geometry, exact point-in-polygon, lookups |
 | `crates/waypost-store` | Index versions in S3-compatible storage: publish, checked download, clean-up |
-| `crates/waypost-builder` | CLI: prepared OSM extracts → index file; publishes it to the storage when asked |
+| `crates/waypost-builder` | CLI: region file → region database → index file; publishes it to the storage when asked |
 | `crates/waypost-server` | HTTP API |
-| `sources/` | Example settings for sources besides OSM |
-| `scripts/` | osmium data preparation and the index build entrypoint |
-| `tools/` | Test point generator and accuracy comparison (Python, stdlib only) |
+| `region/` | Example region file. Your own files go here; git ignores them |
+| `scripts/` | Download and osmium recipes, and the entry point of the builder image |
+| `tools/` | Test point generator, accuracy comparison and the CI jobs for storage and region (Python, stdlib only) |
 | `docker/`, `compose.yaml`, `compose.storage.yaml`, `waypost.env` | Images, compose setup, the example with S3-compatible storage, and settings |
 
 Releases are automatic. Commits on `main` use [Conventional Commits](https://www.conventionalcommits.org); a `feat`, `fix`, `perf` or breaking commit gets a new `vX.Y.Z` tag and images `ghcr.io/yar1k0v/waypost-server` and `ghcr.io/yar1k0v/waypost-builder`. See [docs/operations.md](docs/operations.md#release).
@@ -121,10 +129,4 @@ Code: [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under the [Open Database License](https://opendatacommons.org/licenses/odbl/). An index built from OSM data is a derived database under the same license.
 
-An index can also hold [other sources](docs/sources.md), each under its own licence. For the example files in `sources/`:
-
-| Source | Licence |
-|---|---|
-| GeoNames | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), credit [GeoNames](https://www.geonames.org) |
-| PMGSY habitations (India): Ministry of Rural Development, 2022, [PMGSY Rural Connectivity Datasets](https://geosadak-pmgsy.nic.in/opendata/) | [Government Open Data License - India](https://data.gov.in/government-open-data-license-india) |
-| LGD village boundaries (India): [Local Government Directory](https://lgdirectory.gov.in) | Check the source's terms before you publish an index that holds them |
+A region database and an index can also hold [other sources](docs/region.md#other-sources), each under its own licence. Check the licence of each source before you share a database or an index. GeoNames, for example, is under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) and asks for a credit.

@@ -1,13 +1,15 @@
-//! The settings file for sources besides OSM: which files, how to read them
-//! and when the lookup uses them. docs/sources.md describes every key.
+//! The `[[source]]` entries of the region file: sources besides OSM, how to
+//! read them and when the lookup uses them. docs/region.md describes every key.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use regex::{RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use waypost_core::format::{EXTRA_MAX_DISTANCE_M, ExtraSource, Fills, UseWhen};
+
+use crate::region::{Origin, label, without_address};
 
 /// A place or an area holds the number of its source in one byte. 0 is OSM.
 const MAX_SOURCES: usize = u8::MAX as usize;
@@ -35,7 +37,18 @@ pub enum Format {
     GeonamesPostal,
 }
 
-/// The GeoJSON properties to read.
+impl Format {
+    /// As in the region file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Format::Geojson => "geojson",
+            Format::Geonames => "geonames",
+            Format::GeonamesPostal => "geonames-postal",
+        }
+    }
+}
+
+/// The properties to read.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Fields {
@@ -56,20 +69,14 @@ pub struct Town {
     pub from: u64,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    #[serde(default)]
-    source: Vec<toml::Table>,
-}
-
 /// One `[[source]]` as written.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
     name: String,
     format: Format,
-    url: String,
+    url: Option<String>,
+    file: Option<String>,
     fills: Option<Fills>,
     country: Option<String>,
     use_when: Option<Vec<UseWhen>>,
@@ -84,40 +91,29 @@ struct Entry {
 #[derive(Debug)]
 pub struct Source {
     pub format: Format,
-    pub url: String,
+    pub origin: Origin,
     /// Names that match any of these patterns are left out.
     pub skip_names: RegexSet,
-    /// Empty for the GeoNames formats.
+    /// Fixed for the GeoNames formats.
     pub fields: Fields,
     /// The part that the index stores.
     pub rule: ExtraSource,
 }
 
-pub fn load(path: &Path) -> Result<Vec<Source>> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading the settings file {}", path.display()))?;
-    parse(&text).with_context(|| format!("in the settings file {}", path.display()))
-}
-
-pub fn parse(text: &str) -> Result<Vec<Source>> {
-    let file: File = toml::from_str(text)?;
-    ensure!(!file.source.is_empty(), "no [[source]] found");
+/// Checks the `[[source]]` entries. A relative `file` starts at `dir`.
+pub fn parse(tables: Vec<toml::Table>, dir: &Path) -> Result<Vec<Source>> {
     ensure!(
-        file.source.len() <= MAX_SOURCES,
+        tables.len() <= MAX_SOURCES,
         "more than {MAX_SOURCES} sources"
     );
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (i, table) in file.source.into_iter().enumerate() {
-        // Every error names the source, or its position when it has no name.
-        let label = match table.get("name").and_then(toml::Value::as_str) {
-            Some(name) => format!("source \"{name}\""),
-            None => format!("source number {}", i + 1),
-        };
+    for (i, table) in tables.into_iter().enumerate() {
+        let label = label("source", &table, i);
         let source = table
             .try_into::<Entry>()
-            .map_err(anyhow::Error::from)
-            .and_then(check)
+            .map_err(|e| anyhow!("{}", without_address(e.to_string().trim())))
+            .and_then(|e| check(e, dir))
             .with_context(|| label.clone())?;
         ensure!(
             seen.insert(source.rule.name.clone()),
@@ -128,16 +124,13 @@ pub fn parse(text: &str) -> Result<Vec<Source>> {
     Ok(out)
 }
 
-fn check(e: Entry) -> Result<Source> {
+fn check(e: Entry, dir: &Path) -> Result<Source> {
     let name_ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c);
     ensure!(
         !e.name.is_empty() && e.name.chars().all(name_ok) && e.name != "osm",
         "name must use a-z, 0-9, _ and - only, and must not be \"osm\""
     );
-    ensure!(
-        !e.url.is_empty() && !e.url.contains(char::is_whitespace),
-        "url is empty or has a space"
-    );
+    let origin = Origin::new(e.url, e.file, dir)?;
 
     let fixed = match e.format {
         Format::Geojson => None,
@@ -179,7 +172,15 @@ fn check(e: Entry) -> Result<Source> {
         (Format::Geojson, Some(f)) => f,
         (Format::Geojson, None) => bail!("geojson needs [source.fields] with `name`"),
         (_, Some(_)) => bail!("fields are for geojson only"),
-        (_, None) => Fields::default(),
+        (Format::Geonames, None) => Fields {
+            name: vec!["name".into()],
+            id: Some("geonameid".into()),
+            ..Fields::default()
+        },
+        (Format::GeonamesPostal, None) => Fields {
+            name: vec!["postal code".into()],
+            ..Fields::default()
+        },
     };
     ensure!(
         e.format != Format::Geojson || !fields.name.is_empty(),
@@ -198,7 +199,7 @@ fn check(e: Entry) -> Result<Source> {
 
     Ok(Source {
         format: e.format,
-        url: e.url,
+        origin,
         skip_names: RegexSetBuilder::new(&e.skip_names)
             .case_insensitive(true)
             .build()
@@ -218,6 +219,11 @@ fn check(e: Entry) -> Result<Source> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::region::old_sources;
+
+    fn parse(text: &str) -> Result<Vec<Source>> {
+        old_sources(text, Path::new(""))
+    }
 
     const GEONAMES: &str = "[[source]]\nname = \"places\"\nformat = \"geonames\"\nurl = \"u\"\n";
     const GEOJSON: &str = "[[source]]\nname = \"lines\"\nformat = \"geojson\"\nurl = \"u\"\n";
@@ -299,16 +305,5 @@ mod tests {
         for text in ["", "[[sources]]\nname = \"a\"", "[[source"] {
             assert!(parse(text).is_err(), "{text}");
         }
-    }
-
-    #[test]
-    fn the_example_files_are_valid() {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sources");
-        let mut n = 0;
-        for file in std::fs::read_dir(dir).unwrap() {
-            load(&file.unwrap().path()).unwrap();
-            n += 1;
-        }
-        assert!(n >= 2);
     }
 }

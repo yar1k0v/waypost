@@ -51,6 +51,10 @@ impl Areas {
         )
     }
 
+    pub fn records(&self) -> u64 {
+        self.areas.len() as u64
+    }
+
     pub fn read(&mut self, path: &Path, t: &mut Tables) -> Result<()> {
         let file = std::fs::File::open(path)?;
         for (lineno, line) in BufReader::with_capacity(1 << 20, file).lines().enumerate() {

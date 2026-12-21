@@ -113,7 +113,7 @@ class Job:
             check(os.environ.get(key), f"{key} is not set")
         scripts = self.tmp / "scripts"
         scripts.mkdir()
-        for name in ("prep.sh", "build-index.sh"):
+        for name in ("fetch.sh", "prep.sh", "build-index.sh"):
             shutil.copy(REPO / "scripts" / name, scripts / name)
             (scripts / name).chmod(0o755)
         self.scripts = scripts
@@ -132,8 +132,8 @@ class Job:
 
     def latest(self):
         """(version, settings_id) of the latest stored version, or None."""
-        r = self.builder("--print-published")
-        check(r.returncode == 0, f"--print-published failed: {r.stderr.strip()}")
+        r = self.builder("published")
+        check(r.returncode == 0, f"published failed: {r.stderr.strip()}")
         parts = r.stdout.split()
         return tuple(parts) if parts else None
 
@@ -263,7 +263,7 @@ def run(job):
     end = time.time() + 90
     while True:
         try:
-            r = job.builder("--print-published")
+            r = job.builder("published")
             if r.returncode == 0:
                 break
             err = r.stderr.strip()

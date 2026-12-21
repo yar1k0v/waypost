@@ -68,6 +68,11 @@ impl Streets {
         )
     }
 
+    /// Roads, addresses, interpolations and places read so far.
+    pub fn records(&self) -> u64 {
+        (self.ways.len() + self.addrs.len() + self.interps.len() + self.places.len()) as u64
+    }
+
     pub fn read(&mut self, path: &Path, t: &mut Tables) -> Result<()> {
         let mut addr_nodes: HashMap<i64, AddrNode> = HashMap::new();
         let reader = ElementReader::from_path(path)?;

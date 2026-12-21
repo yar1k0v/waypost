@@ -1,0 +1,22 @@
+# Region file: everything that waypost needs to know about your region.
+# Copy it to region/region.toml, set the address, then: docker compose up -d
+# Your own files in this folder stay out of git. Every key: docs/region.md
+
+# Languages to store besides the default name.
+languages = ["en"]
+
+# One or more OSM extracts. Addresses: https://download.geofabrik.de/
+[[osm]]
+url = "https://download.geofabrik.de/<continent>/<country>-latest.osm.pbf"
+
+# Optional: other sources that fill gaps in OSM, in the order of their priority.
+# Remove the "# " of these lines to use one.
+# [[source]]
+# name = "my-places"
+# format = "geojson"
+# file = "my-places.geojsonl"      # in this folder; or url = "https://..."
+# attribution = "<credit that the licence asks for>"
+#
+# [source.fields]
+# name = ["<property with the name>"]
+# id = "<property with a number>"

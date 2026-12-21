@@ -2,48 +2,54 @@
 
 ## Run with docker compose
 
-Settings live in `waypost.env`:
+What goes into the index stands in the region file: [region.md](region.md). The other settings live in `waypost.env`:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `PBF_URLS` | Switzerland | Geofabrik extract URLs, space-separated. Several countries go into one index |
-| `WAYPOST_LANGS` | `en,de,fr,it` | Languages stored besides `name` |
-| `SOURCES` | | Settings file for sources besides OSM, for example `/etc/waypost/sources/india.toml`. See [sources.md](sources.md) |
-| `REBUILD` | `0` | `1` forces a rebuild, for example to pick up fresh OSM data |
+| `WAYPOST_REGION` | `/etc/waypost/region/region.toml` | The region file. Compose mounts the folder `region/` there. The image itself has no default |
+| `WAYPOST_REGION_DB` | `$WORK_DIR/region` | Folder of the [region database](region.md#region-database). An existing folder with other content is refused |
+| `REBUILD` | `0` | `1` asks for newer data, downloads what is newer, and rebuilds |
+| `WORK_DIR` | `/work` | Folder for the region database. Compose has the volume `work` there |
+| `INDEX_OUT` | `/index/waypost.wpi` | Index file to write |
 | `WAYPOST_PORT` | `8088` | Host port. Set it in the shell or in `.env`, not in `waypost.env` |
 
-The index rebuilds by itself when `PBF_URLS`, `WAYPOST_LANGS`, the `SOURCES` file or the builder image changes.
+The index rebuilds by itself when the region file, one of your own data files or the builder image changes. Only new or changed sources are downloaded.
+
+The settings of 0.3.1 still work instead of `WAYPOST_REGION`, never together with it: `PBF_URLS` (extract addresses, space-separated), `WAYPOST_LANGS` (default `en`) and `SOURCES` (file with other sources). With them each build downloads everything, and the region database is removed after the build. [How to move](region.md#move-from-the-settings-of-031).
 
 ```sh
 docker compose up -d                  # first run downloads and builds
 docker compose logs -f index          # build progress
-docker compose up -d --force-recreate # after a change in waypost.env
+docker compose up -d --force-recreate # after a change in region/ or waypost.env
+docker compose run --rm index show    # what the region database holds
 ```
 
 - The `index` service runs once, then exits. The `server` service starts after it succeeds.
 - When none of these changed, the build is skipped.
-- A failed build leaves the old index in place and the server does not start. Check `docker compose logs index`.
+- A failed run leaves the old index and the region database in place, and the server does not start. Check `docker compose logs index`.
 
 ## Build from source
 
-Needs Rust 1.98+ and osmium-tool. On Windows or macOS without osmium-tool, run `docker compose build index` once and prefix the prep step with `OSMIUM=scripts/osmium-docker.sh`.
+Needs Rust 1.98+, osmium-tool, 7zip and curl. `waypost-builder` runs `fetch.sh` and `prep.sh`, so both must be in the `PATH`. On macOS without osmium-tool, run `docker compose build index` once and set `OSMIUM=scripts/osmium-docker.sh`; the region database must then be below `data/`, as here. On Windows, use the builder image.
 
 ```sh
-curl -fSL -o data/switzerland-latest.osm.pbf https://download.geofabrik.de/europe/switzerland-latest.osm.pbf
-scripts/prep.sh data/switzerland-latest.osm.pbf data/prep
-cargo run --release -p waypost-builder -- --out data/ch.wpi --langs en,de,fr,it data/prep/switzerland-latest
-cargo run --release -p waypost-server -- --index data/ch.wpi --listen 127.0.0.1:8088
+cargo build --release --locked
+export PATH="$PWD/target/release:$PWD/scripts:$PATH"
+export WAYPOST_REGION=region/region.toml WAYPOST_REGION_DB=data/region-db
+waypost-builder prepare
+waypost-builder build --out data/region.wpi
+waypost-server --index data/region.wpi --listen 127.0.0.1:8088
 ```
 
-| Builder flag | Default | Meaning |
-|---|---|---|
-| `--out` | | Index file to write |
-| `--langs` | `en` | Languages stored besides `name` |
-| `--sources` | | Settings file for sources besides OSM, see [sources.md](sources.md) |
-| `--source-dir` | | Directory with the unpacked source files, each named as its source (no extension) |
-| `--print-sources` | | Check the settings file, print a line `name url` per source and exit |
-| `--street-cell` | 0.005 | Street grid cell, degrees |
-| `--admin-cell` | 0.05 | Admin grid cell, degrees |
+| Builder command | Does |
+|---|---|
+| `prepare [--refresh]` | Brings the region database to what the region file asks for. `--refresh` also asks for newer data |
+| `build --out <index>` | Makes the index from the region file and the region database, without network. `--street-cell` (0.005) and `--admin-cell` (0.05) set the grid cells in degrees |
+| `show` | Prints what the region database holds |
+| `settings-id` | Checks the region file and prints a hash of all settings: the region file, the content of your own files and the program |
+| `publish <index> --settings-id <id>`, `published` | See [Index in S3 storage](#index-in-s3-storage) |
+
+Each command reads the settings above; `--region` and `--db` give the region file and the database folder as flags. In the builder image, `build-index.sh` is the entry point: without arguments it runs all steps, with arguments it passes them to `waypost-builder`.
 
 | Server setting | Flag | Env | Default |
 |---|---|---|---|
@@ -52,7 +58,7 @@ cargo run --release -p waypost-server -- --index data/ch.wpi --listen 127.0.0.1:
 | Storage location | `--storage` | `WAYPOST_STORAGE` | empty: serve the local file, see [Index in S3 storage](#index-in-s3-storage) |
 | Version to serve | `--index-version` | `WAYPOST_INDEX_VERSION` | empty: the latest |
 
-Both images run as uid 10001. A bind-mounted index directory must be writable by that uid for the builder and readable for the server.
+Both images run as uid 10001. A bind-mounted index directory must be writable by that uid for the builder and readable for the server. The same uid must be able to write `/work` and to read the region file and your own data.
 
 ## Index in S3 storage
 
@@ -77,18 +83,18 @@ An empty `WAYPOST_*` setting counts as not set. An empty `AWS_*` value does coun
 
 The `index` service (builder image) publishes by itself when `WAYPOST_STORAGE` is set. `scripts/build-index.sh` then:
 
-1. Asks the storage for its latest version before any download, so a wrong address or key fails before the long build. When that version was built from the same settings (URLs, languages, sources file, builder image) and `REBUILD` is not `1`, it prints `storage is up to date: version <version> (set REBUILD=1 to rebuild)` and stops with exit 0. The question also looks up the index file of that version. When its info file does not parse, or its index file is missing or of another size, the run prints a warning with the version and the reason on stderr, counts the storage as having no usable version, and builds (or publishes the local file) as a new version, which then is the latest. A damage that keeps the size and changes the bytes (a wrong SHA-256) is not seen by this question: run with `REBUILD=1`.
-2. Builds as before. A local index that is up to date is not rebuilt, but it is published when the storage has no version for these settings.
+1. Asks the storage for its latest version before any download, so a wrong address or key fails before the long build. When that version was built from the same settings (region file, own files, builder image) and `REBUILD` is not `1`, it prints `storage is up to date: version <version> (set REBUILD=1 to rebuild)` and stops with exit 0. The question also looks up the index file of that version. When its info file does not parse, or its index file is missing or of another size, the run prints a warning with the version and the reason on stderr, counts the storage as having no usable version, and builds (or publishes the local file) as a new version, which then is the latest. A damage that keeps the size and changes the bytes (a wrong SHA-256) is not seen by this question: run with `REBUILD=1`.
+2. Prepares the region database and builds as before. A local index that is up to date is not rebuilt, but it is published when the storage has no version for these settings.
 3. Publishes as the last step and prints `published version <version>`. A failed build or upload ends with an error and the latest version stays as it was.
 4. Removes versions of its own format beyond `WAYPOST_KEEP_VERSIONS`, never the one in `WAYPOST_INDEX_VERSION`. When that version is not stored, it prints a warning and removes nothing in this run. A failed clean-up, or a published version that is not the latest (a wrong clock), is a warning on stderr, not an error. Clean-up deletes one object at a time, because some S3-compatible storages have no bulk delete.
 
 Run one prepare run at a time. Two at once each write their own version, and the one that starts publishing last is the latest. The index file is opened once: its metadata, hash and upload come from the same file, and after the upload the size of the index file in the storage is checked against the info file before the info file is written.
 
-| Builder flag | Env | Meaning |
+| Builder command or flag | Env | Meaning |
 |---|---|---|
-| `--publish <index>` | | Publish this finished index, print the version and exit. Needs `--settings-id <id>` |
-| `--print-published` | | Print `<version> <settings_id>` of the latest version of this format, nothing when there is none or when it is not usable (a warning on stderr, exit code 0). Exit code not 0 when the storage cannot be read |
-| `--storage` | `WAYPOST_STORAGE` | See above. Required with the two flags above |
+| `publish <index> --settings-id <id>` | | Publish this finished index and print the version |
+| `published` | | Print `<version> <settings_id>` of the latest version of this format, nothing when there is none or when it is not usable (a warning on stderr, exit code 0). Exit code not 0 when the storage cannot be read |
+| `--storage` | `WAYPOST_STORAGE` | See above. Required for the two commands above |
 | `--index-version` | `WAYPOST_INDEX_VERSION` | Version that clean-up keeps |
 | `--keep-versions` | `WAYPOST_KEEP_VERSIONS` | Versions to keep, default 3 |
 
@@ -173,17 +179,26 @@ Measured on Switzerland, OSM data of 2026-11-08:
 
 Set a server memory limit of index size + 256 MB or more.
 
+Builder, for a large region: an extract of 1.7 GB with two more sources. Measured on 4 CPUs (2026-12-21); the disk use is computed from measured sizes.
+
+| Item | Value |
+|---|---|
+| Region database | 3.5 GB |
+| Disk, first run | 6.1 GB |
+| Disk, new data for every source while the old index and database are still there | 11.6 GB |
+| Memory | 3.4 GB |
+
 ## Accuracy checks
 
 | Check | Command |
 |---|---|
-| Test points from an index | `python tools/golden_gen.py --index data/ch.wpi --n 10000 --out data/points.jsonl` |
+| Test points from an index | `python tools/golden_gen.py --index data/region.wpi --n 10000 --out data/points.jsonl` |
 | Save answers as a baseline | `python tools/compare.py --golden data/points.jsonl --waypost http://127.0.0.1:8088 --baseline data/baseline.jsonl --write-baseline` |
 | Compare with the baseline | `python tools/compare.py --golden data/points.jsonl --waypost http://127.0.0.1:8088 --baseline data/baseline.jsonl` |
 | Two servers (A/B) | `python tools/compare.py --golden data/points.jsonl --waypost http://127.0.0.1:8088 --against http://127.0.0.1:8089` |
 | Against another geocoder's stored answers | `python tools/compare_reference.py data/reference-reverse.jsonl http://127.0.0.1:8088` |
 
-- CI (`.github/workflows/accuracy.yml`) builds the base branch and the pull request on the same Switzerland index. It fails when any field changes on more than 0.5% of points.
+- CI (`.github/workflows/accuracy.yml`) builds an index of the same Switzerland extract with the base branch and with the pull request, each with its own scripts. It fails when any field changes on more than 0.5% of points.
 - It runs on pull requests that change `crates/`, `tools/`, `scripts/`, `Cargo.toml`, `Cargo.lock` or the workflow itself.
 - Test points and answers stay in `data/` (git-ignored). The repository holds no OSM data.
 - ⚠ Keep real location data in `data/` only. Never commit it.
@@ -217,10 +232,14 @@ Releases are automatic. Nobody edits `version` or pushes tags by hand.
 | Server stops with `index version ... is damaged` | The download or the stored file is wrong. Publish a new version, or set `WAYPOST_INDEX_VERSION` to an earlier one. There is no fallback to an older version. A prepare run sees a missing or short index file and an info file that does not parse (warning, then it publishes a new version). A wrong SHA-256 with the right size is not seen: run it with `REBUILD=1` |
 | Server stops with `holds no index of format N` | The prepare run with this waypost version has not published yet. Run it first |
 | Server stops with `... needs N bytes on the disk` | Give the server a bigger disk |
-| Prepare run: `storage is up to date` but the data is old | Set `REBUILD=1` for fresh OSM data |
+| Prepare run: `storage is up to date` but the data is old | Set `REBUILD=1` for fresh data |
 | Prepare run fails before the download | The storage address or credentials are wrong: the run asks the storage first |
 | Server killed for memory | Memory limit below index size + 256 MB |
 | Empty addresses in one region | `/v1/info` sources: is that country's extract in the index? |
-| `lang xx is not in this index` | Add the language to `WAYPOST_LANGS` and rebuild |
-| Build fails after a change in the `SOURCES` file | The log names the source and the key or line |
-| Build fails | `docker compose logs index`. The old index stays in place until a build completes |
+| `lang xx is not in this index` | Add the language to `languages` in the region file and run again. No download is needed |
+| Run stops after a change in the region file | The log names the entry and the key, or the line |
+| `WAYPOST_REGION is set: remove ...` | Old and new settings at the same time. Remove the ones it names |
+| `another run is using the region database` | Wait until that run has ended. The lock goes with its process, also after a crash |
+| `... holds other files` | `WAYPOST_REGION_DB` needs a folder of its own |
+| Every run downloads everything | `/work` is not on a volume, the old settings are in use, or `REBUILD` is still `1` |
+| Run fails | `docker compose logs index`. The old index stays in place until a build completes |

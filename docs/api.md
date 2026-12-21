@@ -36,7 +36,7 @@ curl 'http://127.0.0.1:8088/v1/reverse?lat=46.2044&lon=6.1432&lang=fr'
 | `address.*` | `house_number`, `street`, `road_class`, `suburb`, `locality`, `district`, `state`, `postcode`, `country`, `country_code`; absent fields are omitted |
 | `display` | One-line address |
 | `source` | `osm_type` (`node`, `way`, `relation`) and `osm_id` of the object that decided `match`, plus `data_date` of the index's OSM data. `osm_*` absent for `none` |
-| `source.dataset`, `source.dataset_id` | Set instead of `osm_*` when another source than OSM decided the match: the name of the source in the [settings file](sources.md), and the record's code there (absent when it has none) |
+| `source.dataset`, `source.dataset_id` | Set instead of `osm_*` when another source than OSM decided the match: the name of the source in the [region file](region.md#other-sources), and the record's code there (absent when it has none) |
 
 ## POST /v1/reverse/batch
 
@@ -100,7 +100,7 @@ For clients written against the older geocoder contract. They answer in that con
 
 | Endpoint | Answer |
 |---|---|
-| `GET /v1/info` | Index metadata: builder version, build time, OSM extracts, data date, settings. `extra` lists the [other sources](sources.md) with their rules and `attribution`. `index_version` is the stored version the server serves, for example `20261221T114659Z-8c1d2e3f`; it is left out when the index is a local file (see [operations](operations.md#index-in-s3-storage)) |
+| `GET /v1/info` | Index metadata: builder version, build time, OSM extracts, data date, settings. `extra` lists the [other sources](region.md#other-sources) with their rules and `attribution`. `index_version` is the stored version the server serves, for example `20261221T114659Z-8c1d2e3f`; it is left out when the index is a local file (see [operations](operations.md#index-in-s3-storage)) |
 | `GET /healthz` | 200 `ok` while the process runs |
 | `GET /readyz` | 200 after the index is loaded and warmed, else 503. Also 503 while the server shuts down |
 | `GET /metrics` | Prometheus text: request counters, `waypost_reverse_seconds` and `waypost_snap_seconds` histograms, `waypost_ready` |

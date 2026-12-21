@@ -67,3 +67,15 @@ jobs:
       # A disk of 4 KB for the scenario "the disk is too small".
       - run: sudo mkdir /small && sudo mount -t tmpfs -o size=4k,uid=$(id -u) tmpfs /small
       - run: python3 tools/storage_test.py --bin target/debug --small-dir /small
+
+  # Region file and region database: the real scripts and binaries on invented
+  # data, from a local web server with and without ETag (tools/region_test.py).
+  region:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool 7zip
+      - run: cargo build --locked
+      - run: python3 tools/region_test.py --bin target/debug

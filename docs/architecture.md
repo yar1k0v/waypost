@@ -5,14 +5,18 @@
 ```mermaid
 flowchart LR
     geofabrik["Geofabrik<br/>OSM country extracts"]
+    others["Other sources<br/>web or your own files"]
     storage[("S3-compatible storage<br/>optional")]
     clients["Client services<br/>(any language)"]
     subgraph waypost["waypost (docker compose)"]
         builder["index<br/>builder image, runs once"]
+        regiondb[("work volume<br/>region database")]
         store[("index volume<br/>waypost.wpi")]
         server["server<br/>server image"]
     end
     builder -- "downloads .osm.pbf (HTTPS)" --> geofabrik
+    builder -. "reads" .-> others
+    builder -- "keeps the records of every source" --> regiondb
     builder -- "writes versioned index" --> store
     server -- "loads index at start" --> store
     builder -. "publishes a version" .-> storage
@@ -22,8 +26,10 @@ flowchart LR
 
 | Part | Runs as | Does |
 |---|---|---|
-| waypost-builder | `index` service, builder image | Downloads extracts, prepares them with osmium-tool, writes one index file |
-| Index volume | Docker volume `index` | Holds `waypost.wpi` and the settings it was built from |
+| waypost-builder | `index` service, builder image | Reads the region file, keeps the region database, writes one index file. curl, 7zip and osmium-tool run in `fetch.sh` and `prep.sh` |
+| Region file | `region/region.toml`, yours | Extracts, languages, other sources and their rules. [region.md](region.md) |
+| Region database | Docker volume `work` | One folder of plain files per source, and a manifest |
+| Index volume | Docker volume `index` | Holds `waypost.wpi` and a hash of the settings it was built from |
 | waypost-server | `server` service, server image | Memory-maps the index and answers HTTP lookups |
 | waypost-core | Rust library | Index format, geometry and lookups, shared by builder and server |
 | waypost-store | Rust library | Index versions in S3-compatible storage: publish, find the wanted version, checked download, clean-up. Used by builder and server |
@@ -34,27 +40,35 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     participant J as build-index.sh
-    participant G as Geofabrik
-    participant O as osmium-tool
     participant B as waypost-builder
+    participant G as Geofabrik, other sources
+    participant O as osmium-tool
+    participant D as Region database
     participant S as Index volume
-    J->>G: GET country-latest.osm.pbf
-    J->>O: tags-filter + add-locations-to-ways
-    O-->>J: streets.pbf (ways carry coordinates)
-    J->>O: tags-filter + export polygons
-    O-->>J: areas.geojsonseq (assembled multipolygons)
-    J->>B: build --langs en,de,fr,it prefixes...
-    B-->>J: index.wpi (written to .tmp, then renamed)
-    J->>S: rename .tmp to waypost.wpi
+    J->>B: settings-id (checks the region file)
+    Note over J: the index has this id and no REBUILD=1: say so, stop
+    J->>B: prepare
+    B->>D: lock, read the manifest
+    B->>G: GET what is new or changed (fetch.sh)
+    B->>O: tags-filter, add-locations-to-ways, export polygons (prep.sh)
+    O-->>D: streets.pbf, areas.geojsonseq
+    B->>D: other sources as GeoJSON lines
+    B->>D: read each new source once, then replace the manifest
+    J->>B: build
+    D-->>B: records of every source
+    B->>S: waypost.wpi (written to .tmp, then renamed)
 ```
 
+- The region database holds what the sources say. All rules (order, distance, name patterns, fields, languages) work in `build`, so a changed rule needs no download and no network.
+- Only the manifest says which folders count. It changes once per run, by a rename, after every new source was read. A run that fails leaves database and index as they were.
+- A refresh sends one request per source: with the stored ETag, else with the stored date. The answer 304 keeps the source.
 - osmium-tool assembles multipolygons and attaches node locations. The Rust builder never holds a planet-size node table.
-- Several countries go into one index: pass several prefixes to the builder.
+- Several countries go into one index: one `[[osm]]` entry each.
 - Switzerland (2026-11-08): about 1 minute of osmium prep, 10 seconds of build, a 369 MB index.
 
 ## Index in S3 storage
 
-Optional (`WAYPOST_STORAGE`). The prepare run builds as above, then `waypost-builder --publish` uploads the index as a new version; the server downloads it at start. Settings, rights and rollout: [operations](operations.md#index-in-s3-storage).
+Optional (`WAYPOST_STORAGE`). The prepare run builds as above, then `waypost-builder publish` uploads the index as a new version; the server downloads it at start. Settings, rights and rollout: [operations](operations.md#index-in-s3-storage).
 
 ```mermaid
 sequenceDiagram
@@ -107,9 +121,9 @@ Per admin cell the index stores, for each area that touches it, whether the cell
 
 ### Sources besides OSM
 
-A settings file can add sources that fill gaps: villages without a name, or missing postcodes. OSM values are never replaced. [sources.md](sources.md) has the settings and the exact rules.
+The region file can add sources that fill gaps: villages without a name, or missing postcodes. OSM values are never replaced. [region.md](region.md#other-sources) has the settings and the exact rules.
 
-- The builder has one reader per format (`geojson`, `geonames`, `geonames-postal`). Each writes the same places and areas as OSM data, so the lookup does not know formats.
+- `prepare` turns every format (`geojson`, `geonames`, `geonames-postal`) into GeoJSON lines, so `build` has one reader. It writes the same places and areas as OSM data, so the lookup does not know formats.
 - A source of places is asked in the cases of its `use_when`: OSM has no locality, only a far city, or only the name of a boundary with no town centre near.
 - `distance_to` in the answer says whether `distance_m` was measured to the locality or to the suburb, because a source can fill either.
 - `dataset` in a place or an area is the number of its source: 0 is OSM, 1 is the first entry of `extra` in the metadata. The rule of each source is stored there too.

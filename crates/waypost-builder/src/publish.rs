@@ -1,4 +1,4 @@
-//! Publishing the index to S3-compatible storage (`--publish`, `--print-published`).
+//! Publishing the index to S3-compatible storage (`publish`, `published`).
 
 use std::path::Path;
 

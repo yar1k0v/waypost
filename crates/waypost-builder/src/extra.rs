@@ -1,12 +1,13 @@
-//! Readers for sources besides OSM, one per format. Each turns a record into
-//! the same places and areas that OSM data becomes, so the index and the
-//! server do not know formats.
+//! The reader for sources besides OSM. It turns a record into the same places
+//! and areas that OSM data becomes, so the index and the server do not know
+//! formats. The region database holds GeoJSON lines for every source; GeoNames
+//! files become such lines here.
 
 use std::borrow::Cow;
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 
-use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Map, Value, json};
 use waypost_core::format::Fills;
 use waypost_core::geo::{LocalFrame, Point};
 use waypost_core::model::{Area, AreaKind, Place, PlaceKind, StrRef};
@@ -19,8 +20,43 @@ use crate::streets::Streets;
 /// Outlines keep every vertex that is further than this from the simplified
 /// line. An outline does not need to be exact to name a village.
 const TOLERANCE_M: f64 = 15.0;
-const GEONAMES_COLUMNS: usize = 19;
-const GEONAMES_POSTAL_COLUMNS: usize = 12;
+/// Columns: https://download.geonames.org/export/dump/readme.txt
+const GEONAMES: [&str; 19] = [
+    "geonameid",
+    "name",
+    "asciiname",
+    "alternatenames",
+    "latitude",
+    "longitude",
+    "feature class",
+    "feature code",
+    "country code",
+    "cc2",
+    "admin1 code",
+    "admin2 code",
+    "admin3 code",
+    "admin4 code",
+    "population",
+    "elevation",
+    "dem",
+    "timezone",
+    "modification date",
+];
+/// Columns: https://download.geonames.org/export/zip/readme.txt
+const GEONAMES_POSTAL: [&str; 12] = [
+    "country code",
+    "postal code",
+    "place name",
+    "admin name1",
+    "admin code1",
+    "admin name2",
+    "admin code2",
+    "admin name3",
+    "admin code3",
+    "latitude",
+    "longitude",
+    "accuracy",
+];
 /// GeoNames codes of settlements that are gone, and of parts of a town.
 const GEONAMES_SKIP: [&str; 5] = ["PPLQ", "PPLH", "PPLCH", "PPLW", "PPLX"];
 
@@ -63,11 +99,7 @@ pub fn read(
         if line.trim().is_empty() {
             continue;
         }
-        let record = match source.format {
-            Format::Geojson => geojson(&line, source),
-            Format::Geonames => geonames(&line, source),
-            Format::GeonamesPostal => geonames_postal(&line, source),
-        };
+        let record = geojson(&line, source);
         let Some(r) = record.with_context(|| format!("line {}", i + 1))? else {
             n.skipped += 1;
             continue;
@@ -134,6 +166,12 @@ pub fn read(
 fn geojson(line: &str, source: &Source) -> Result<Option<Record>> {
     let f: Value = serde_json::from_str(line)?;
     let (p, fields) = (&f["properties"], &source.fields);
+    // Class P is settlements. Class S, for example, holds railway stations.
+    if source.format == Format::Geonames
+        && (p["feature class"] != "P" || GEONAMES_SKIP.iter().any(|c| p["feature code"] == *c))
+    {
+        return Ok(None);
+    }
     let name = fields.name.iter().find_map(|field| {
         let raw = text(&p[field])?;
         match fields.replace.get(field) {
@@ -169,38 +207,43 @@ fn geojson(line: &str, source: &Source) -> Result<Option<Record>> {
     }))
 }
 
-/// Columns: https://download.geonames.org/export/dump/readme.txt
-fn geonames(line: &str, source: &Source) -> Result<Option<Record>> {
-    let c = columns(line, GEONAMES_COLUMNS)?;
-    // Class P is settlements. Class S, for example, holds railway stations.
-    if c[6] != "P" || GEONAMES_SKIP.contains(&c[7]) {
-        return Ok(None);
+/// Writes a GeoNames file as GeoJSON lines: all records, all columns. A record
+/// without a position gets no geometry.
+pub fn geonames_records(input: impl BufRead, format: Format, out: &mut impl Write) -> Result<()> {
+    let columns: &[&str] = match format {
+        Format::Geonames => &GEONAMES,
+        Format::GeonamesPostal => &GEONAMES_POSTAL,
+        Format::Geojson => bail!("not a GeoNames format"),
+    };
+    for (i, line) in input.lines().enumerate() {
+        let line = line.with_context(|| format!("line {}", i + 1))?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        let values: Vec<&str> = line.split('\t').collect();
+        ensure!(
+            values.len() == columns.len(),
+            "line {}: {} columns, {} expected",
+            i + 1,
+            values.len(),
+            columns.len()
+        );
+        let degrees = |name: &str| {
+            let at = columns.iter().position(|c| *c == name)?;
+            values[at].parse::<f64>().ok()
+        };
+        let (lat, lon) = (degrees("latitude"), degrees("longitude"));
+        let geometry =
+            point(lat, lon).map(|_| json!({ "type": "Point", "coordinates": [lon, lat] }));
+        let properties: Map<String, Value> = columns
+            .iter()
+            .zip(&values)
+            .map(|(c, v)| (c.to_string(), Value::from(*v)))
+            .collect();
+        let record = json!({ "type": "Feature", "properties": properties, "geometry": geometry });
+        writeln!(out, "{record}")?;
     }
-    let id = c[0].parse().ok();
-    Ok(tab_point(source, c[1], id, c[4], c[5]))
-}
-
-/// Columns: https://download.geonames.org/export/zip/readme.txt
-fn geonames_postal(line: &str, source: &Source) -> Result<Option<Record>> {
-    let c = columns(line, GEONAMES_POSTAL_COLUMNS)?;
-    Ok(tab_point(source, c[1], None, c[9], c[10]))
-}
-
-fn columns(line: &str, n: usize) -> Result<Vec<&str>> {
-    let c: Vec<&str> = line.split('\t').collect();
-    ensure!(c.len() == n, "{} columns, {n} expected", c.len());
-    Ok(c)
-}
-
-fn tab_point(source: &Source, name: &str, id: Option<u64>, lat: &str, lon: &str) -> Option<Record> {
-    let name = usable(source, name).filter(|n| !source.skip_names.is_match(n))?;
-    let shape = Shape::Point(point(lat.parse().ok(), lon.parse().ok())?);
-    Some(Record {
-        name,
-        id,
-        town: None,
-        shape,
-    })
+    Ok(())
 }
 
 fn point(lat: Option<f64>, lon: Option<f64>) -> Option<Point> {
@@ -322,19 +365,48 @@ mod tests {
     use waypost_core::format::BuildSettings;
 
     use super::*;
-    use crate::sources;
+    use crate::region::old_sources;
 
-    fn example(file: &str, name: &str) -> Source {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sources");
-        let all = sources::load(&dir.join(file)).unwrap();
-        all.into_iter().find(|s| s.rule.name == name).unwrap()
+    fn source(text: &str) -> Source {
+        let text = format!("[[source]]\nname = \"s\"\nurl = \"u\"\n{text}");
+        let mut all = old_sources(&text, std::path::Path::new("")).unwrap();
+        all.remove(0)
+    }
+
+    /// Outlines and points with every key that a GeoJSON source can have.
+    fn outlines() -> Source {
+        source(
+            r#"
+            format = "geojson"
+            skip_names = ['\bforest', '^null$']
+            [source.fields]
+            name = ["title", "old_title"]
+            id = "code"
+            town = { field = "class", from = 800000 }
+            [source.fields.replace.old_title]
+            '\' = "I"
+            "_" = " "
+            "#,
+        )
+    }
+
+    fn points() -> Source {
+        source("format = \"geojson\"\nfields = { name = [\"title\"], id = \"code\" }")
+    }
+
+    fn geonames() -> Source {
+        source("format = \"geonames\"")
     }
 
     fn postal() -> Source {
-        let mut s = example("kazakhstan.toml", "geonames");
-        s.format = Format::GeonamesPostal;
-        s.rule.fills = Fills::Postcode;
-        s
+        source("format = \"geonames-postal\"")
+    }
+
+    /// The GeoJSON lines that the region database holds for a GeoNames file.
+    fn stored(text: &str, format: Format) -> Result<String> {
+        let mut out = Vec::new();
+        geonames_records(text.as_bytes(), format, &mut out)?;
+        Ok(String::from_utf8(out)?)
     }
 
     fn read_all(text: &str, source: &Source) -> Result<Counts> {
@@ -375,86 +447,22 @@ mod tests {
     }
 
     #[test]
-    fn india_habitations_named_after_a_caste_are_left_out() {
-        let source = example("india.toml", "pmgsy");
-        let kept = |s: &str| {
-            let r = geojson(&feature(json!({ "HAB_NAME": s })), &source).unwrap();
-            r.is_some()
-        };
-        for s in [
-            "Harijan Tola",
-            "HARIJANPADA",
-            "Adiwasiwadi",
-            "Adivashi Tola",
-            "Aadiwashi Pada",
-            "Badhal Chamaran",
-            "Chamrauti",
-            "Rampur H.W.",
-            "Rampur H W",
-            "S.C.Colony",
-            "S T Colony Rampur",
-            "ST COLONY",
-            "Rampur ST",
-            "Rampur STcolony",
-            "SC/ST Houses",
-            "Kattoor St Ooru",
-            "Chamardiha",
-            "Chamar",
-        ] {
-            assert!(!kept(s), "{s}");
-        }
-        for s in [
-            "Stambhpur",
-            "Chamarajanagar",
-            "Chamareddihalli",
-            "Chamarayanakote",
-            "Scindia Nagar",
-            "K V Puram",
-            "St. Andrews",
-            "ST. THOMAS MOUNT",
-            "Upper St Marys",
-            "Bus Stand",
-        ] {
-            assert!(kept(s), "{s}");
-        }
-    }
-
-    #[test]
-    fn india_outlines_of_forests_and_rivers_are_left_out() {
-        let source = example("india.toml", "lgd");
-        let of = |census: &str, survey: &str, code: &str| {
-            let p = json!({ "vilname11": census, "vilnam_soi": survey, "vilcode11": code });
+    fn a_source_is_read_by_its_fields() {
+        let source = outlines();
+        let of = |title: &str, old_title: &str, class: &str| {
+            let p = json!({ "title": title, "old_title": old_title, "class": class });
             let r = geojson(&feature(p), &source).unwrap();
             r.map(|r| (r.name, r.town == Some(true)))
         };
-        for s in [
-            "FOREST",
-            "R F",
-            "P.F.",
-            "ALAGAR HILLS R.F.",
-            "R E S E R V E D   F O R E S T",
-            "RIVER BED",
-            "PALAR RIVER",
-            "JAIPUR NAGAR NIGAM AREA",
-            "HILL BLOCK NO 4",
-            "NULL",
-        ] {
-            assert_eq!(of("", s, ""), None, "{s}");
+        let is = |name: &str, town| Some((name.to_string(), town));
+        assert_eq!(of("Examplepur", "Other", "1"), is("Examplepur", false));
+        assert_eq!(of("Kundanpur (CT)", "", "800123"), is("Kundanpur", true));
+        // The characters are replaced in the property that names them only.
+        assert_eq!(of("", "DAL\\P_NAGAR", ""), is("Dalip Nagar", false));
+        assert_eq!(of("Dal\\pnagar", "", ""), is("Dal\\pnagar", false));
+        for (title, old_title) in [("OLD FOREST", ""), ("NULL", "x"), ("", "")] {
+            assert_eq!(of(title, old_title, "1"), None, "{title}");
         }
-        assert_eq!(of("Harijanpur", "", "129"), None);
-        let is = |name: &str, kind| Some((name.to_string(), kind));
-        let (town, village) = (true, false);
-        assert_eq!(of("Examplepur", "R F", "1"), is("Examplepur", village));
-        assert_eq!(of("Jungle Kalesar", "", ""), is("Jungle Kalesar", village));
-        assert_eq!(of("Rampur Urf Rf", "", ""), None);
-        assert_eq!(
-            of("Bara Urf Raipur", "", ""),
-            is("Bara Urf Raipur", village)
-        );
-        assert_eq!(of("Kundanpur (CT)", "", "800123"), is("Kundanpur", town));
-        // Symbols stand for long vowels in the survey's names only.
-        assert_eq!(of("", "DAL\\PNAGAR", ""), is("Dalipnagar", village));
-        assert_eq!(of("Rampur @ Bara", "", ""), is("Rampur @ Bara", village));
     }
 
     const KZ: &str =
@@ -463,26 +471,47 @@ mod tests {
 
     #[test]
     fn geonames_keeps_living_settlements() {
-        let source = example("kazakhstan.toml", "geonames");
-        let r = geonames(KZ, &source).unwrap().unwrap();
+        let of = |line: &str| {
+            let line = stored(line, Format::Geonames).unwrap();
+            geojson(&line, &geonames()).unwrap()
+        };
+        let r = of(KZ).unwrap();
         assert_eq!((r.name.as_str(), r.id), ("Aksu", Some(1)));
         for (from, to) in [
             ("\tP\tPPL\t", "\tS\tRSTN\t"),
             ("\tPPL\t", "\tPPLX\t"),
             ("\tPPL\t", "\tPPLQ\t"),
+            // Not a position.
+            ("\t52.0\t", "\t\t"),
         ] {
-            assert!(geonames(&KZ.replace(from, to), &source).unwrap().is_none());
+            assert!(of(&KZ.replace(from, to)).is_none(), "{to}");
         }
-        let r = geonames_postal(CH, &postal()).unwrap().unwrap();
+        let line = stored(CH, Format::GeonamesPostal).unwrap();
+        let r = geojson(&line, &postal()).unwrap().unwrap();
         assert_eq!((r.name.as_str(), r.id), ("8001", None));
     }
 
     #[test]
+    fn fr_reg_3_3_codes_parents_and_other_names_are_stored() {
+        let line = KZ
+            .replace("\tAksu\t\t", "\tAksu\tAqsu,Ermak\t")
+            .replace("\tKZ\t\t\t", "\tKZ\t\t11\t");
+        let railway = KZ.replace("\tP\tPPL\t", "\tS\tRSTN\t");
+        let text = stored(&format!("{line}\n{railway}\n"), Format::Geonames).unwrap();
+        // All records, also those that the build does not use.
+        assert_eq!(text.lines().count(), 2);
+        let f: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let p = &f["properties"];
+        assert_eq!(p["alternatenames"], "Aqsu,Ermak");
+        assert_eq!(p["country code"], "KZ");
+        assert_eq!(p["admin1 code"], "11");
+        assert_eq!(p["geonameid"], "1");
+        assert_eq!(f["geometry"]["coordinates"], json!([76.9, 52.0]));
+    }
+
+    #[test]
     fn numbers_in_geojson_may_be_floats() {
-        let settings = |text: &str| {
-            let head = "[[source]]\nname = \"s\"\nformat = \"geojson\"\nurl = \"u\"\n";
-            sources::parse(&format!("{head}{text}")).unwrap().remove(0)
-        };
+        let settings = |text: &str| source(&format!("format = \"geojson\"\n{text}"));
         let codes = settings("fills = \"postcode\"\nfields = { name = [\"plz\"] }");
         let code = |v: Value| {
             let r = geojson(&feature(json!({ "plz": v })), &codes).unwrap();
@@ -513,42 +542,40 @@ mod tests {
 
     #[test]
     fn a_misspelt_id_or_town_property_fails() {
-        let mut source = example("india.toml", "lgd");
-        let line = feature(json!({ "vilname11": "Examplepur", "vil_lgd": 1, "vilcode11": "129" }));
+        let mut source = outlines();
+        let line = feature(json!({ "title": "Examplepur", "code": 1, "class": "129" }));
         assert!(read_all(&line, &source).is_ok());
-        source.fields.id = Some("vil_lgdd".into());
+        source.fields.id = Some("codee".into());
         let e = read_all(&line, &source).unwrap_err().to_string();
-        assert!(e.contains("vil_lgdd"), "{e}");
+        assert!(e.contains("codee"), "{e}");
         source.fields.id = None;
-        source.fields.town.as_mut().unwrap().field = "code".into();
+        source.fields.town.as_mut().unwrap().field = "clas".into();
         let e = read_all(&line, &source).unwrap_err().to_string();
-        assert!(e.contains("\"code\""), "{e}");
+        assert!(e.contains("\"clas\""), "{e}");
     }
 
     #[test]
     fn a_file_without_a_usable_record_fails() {
-        let outline = r#"{"properties":{"vilname11":"Examplepur","vil_lgd":1,"vilcode11":"129"},"geometry":{"type":"Polygon","coordinates":[[[80.0,26.0],[80.1,26.0],[80.1,26.1],[80.0,26.0]]]}}"#;
-        let hab = feature(json!({ "HAB_NAME": "RAMPUR", "HAB_ID": 2 }));
-        let lgd = example("india.toml", "lgd");
-        let pmgsy = example("india.toml", "pmgsy");
-        let geo = example("kazakhstan.toml", "geonames");
-        let n = read_all(&format!("{outline}\n{hab}\n"), &lgd).unwrap();
+        let outline = r#"{"properties":{"title":"Examplepur","code":1,"class":"129"},"geometry":{"type":"Polygon","coordinates":[[[80.0,26.0],[80.1,26.0],[80.1,26.1],[80.0,26.0]]]}}"#;
+        let point = feature(json!({ "title": "RAMPUR", "code": 2 }));
+        // Prepare writes the lines and reads them once.
+        let tab =
+            |text: &str, s: &Source| stored(text, s.format).and_then(|lines| read_all(&lines, s));
+        let n = read_all(&format!("{outline}\n{}\n", feature(json!({}))), &outlines()).unwrap();
         assert_eq!((n.kept, n.skipped), (1, 1));
-        assert_eq!(read_all(&format!("{KZ}\n"), &geo).unwrap().kept, 1);
-        assert_eq!(read_all(&format!("{CH}\n"), &postal()).unwrap().kept, 1);
+        assert_eq!(read_all(&point, &points()).unwrap().kept, 1);
+        assert_eq!(tab(&format!("{KZ}\n"), &geonames()).unwrap().kept, 1);
+        assert_eq!(tab(&format!("{CH}\n"), &postal()).unwrap().kept, 1);
         for bad in ["", "{\"error\":\"not found\"}", "<html>", KZ] {
-            for source in [&lgd, &pmgsy] {
-                assert!(read_all(bad, source).is_err(), "{bad}");
-            }
+            assert!(read_all(bad, &outlines()).is_err(), "{bad}");
+            assert!(read_all(bad, &points()).is_err(), "{bad}");
         }
-        assert!(read_all(&hab, &lgd).is_err());
-        assert!(read_all(outline, &pmgsy).is_err());
         for bad in ["", "<html>", outline] {
-            assert!(read_all(bad, &geo).is_err(), "{bad}");
-            assert!(read_all(bad, &postal()).is_err(), "{bad}");
+            assert!(tab(bad, &geonames()).is_err(), "{bad}");
+            assert!(tab(bad, &postal()).is_err(), "{bad}");
         }
-        assert!(read_all(CH, &geo).is_err());
-        assert!(read_all(KZ, &postal()).is_err());
+        assert!(tab(CH, &geonames()).is_err());
+        assert!(tab(KZ, &postal()).is_err());
     }
 
     #[test]

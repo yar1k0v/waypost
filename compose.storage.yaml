@@ -1,7 +1,8 @@
 # Local waypost with the index in S3-compatible storage (SeaweedFS).
 #   docker compose -f compose.yaml -f compose.storage.yaml up -d
 # The index service builds and publishes the index, the server downloads it
-# into its own volume. compose.yaml and waypost.env stay as they are.
+# into its own volume. compose.yaml, waypost.env and your region file stay as
+# they are; the region database stays in the volume of the index service.
 #
 # This is an example: the storage is open (no keys) and has no published
 # port, so only the two services can reach it. For a real storage set

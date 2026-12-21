@@ -1,6 +1,8 @@
-# Local waypost: builds an index from the extracts in waypost.env, then serves it.
-#   docker compose up -d   first run downloads and builds, later runs reuse the index
-# Settings live in waypost.env. After a change: docker compose up -d --force-recreate
+# Local waypost: prepares the region in region/region.toml, builds an index, serves it.
+#   cp region/example.toml region/region.toml   then set the address in the copy
+#   docker compose up -d   first run downloads and builds, later runs reuse both
+#   docker compose run --rm index show   what the region database holds
+# After a change in region/ or waypost.env: docker compose up -d --force-recreate
 name: waypost
 
 services:
@@ -10,7 +12,9 @@ services:
     env_file: waypost.env
     volumes:
       - index:/index
-      - ./sources:/etc/waypost/sources:ro
+      # The region database. Without it every run downloads everything again.
+      - work:/work
+      - ./region:/etc/waypost/region:ro
 
   server:
     build: { context: ., dockerfile: docker/Dockerfile, target: server }
@@ -25,3 +29,4 @@ services:
 
 volumes:
   index:
+  work:

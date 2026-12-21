@@ -2,6 +2,11 @@ stone.exe
 /stone/
 /target/
 /.stone/
+/.relate/
+/knowledge/
 /data/
+# Region files and data of the user. Only the example is in the repository.
+/region/*
+!/region/example.toml
 __pycache__/
 CLAUDE.local.md
