@@ -9,7 +9,7 @@ use waypost_core::format::{BuildSettings, IndexWriter, Meta};
 use waypost_core::model::sec;
 
 use crate::areas::Areas;
-use crate::database::{Database, PLACES};
+use crate::database::{AREAS, Database, PLACES, STREETS};
 use crate::extra::{self, Counts};
 use crate::region::Region;
 use crate::sources::Source;
@@ -51,13 +51,10 @@ impl Reader {
     /// Reads one OSM extract. Returns the number of records read so far.
     pub fn osm(&mut self, dir: &Path) -> Result<u64> {
         self.st
-            .read(&file_with_ending(dir, ".streets.pbf")?, &mut self.tables)
+            .read(&file_with_ending(dir, STREETS)?, &mut self.tables)
             .context("reading streets")?;
         self.ar
-            .read(
-                &file_with_ending(dir, ".areas.geojsonseq")?,
-                &mut self.tables,
-            )
+            .read(&file_with_ending(dir, AREAS)?, &mut self.tables)
             .context("reading areas")?;
         Ok(self.st.records() + self.ar.records())
     }

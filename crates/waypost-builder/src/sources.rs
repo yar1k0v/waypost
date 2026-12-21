@@ -4,12 +4,12 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use regex::{RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use waypost_core::format::{EXTRA_MAX_DISTANCE_M, ExtraSource, Fills, UseWhen};
 
-use crate::region::{Origin, label, without_address};
+use crate::region::{Origin, convert, label};
 
 /// A place or an area holds the number of its source in one byte. 0 is OSM.
 const MAX_SOURCES: usize = u8::MAX as usize;
@@ -110,9 +110,7 @@ pub fn parse(tables: Vec<toml::Table>, dir: &Path) -> Result<Vec<Source>> {
     let mut out = Vec::new();
     for (i, table) in tables.into_iter().enumerate() {
         let label = label("source", &table, i);
-        let source = table
-            .try_into::<Entry>()
-            .map_err(|e| anyhow!("{}", without_address(e.to_string().trim())))
+        let source = convert(table)
             .and_then(|e| check(e, dir))
             .with_context(|| label.clone())?;
         ensure!(
@@ -157,7 +155,7 @@ fn check(e: Entry, dir: &Path) -> Result<Source> {
     if let Some(c) = &e.country {
         ensure!(
             COUNTRIES.split(' ').any(|known| known == c),
-            "country \"{c}\" is not an ISO 3166-1 alpha-2 code such as \"DE\""
+            "country is not an ISO 3166-1 alpha-2 code such as \"DE\""
         );
     }
 

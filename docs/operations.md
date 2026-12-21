@@ -26,7 +26,7 @@ docker compose run --rm index show    # what the region database holds
 
 - The `index` service runs once, then exits. The `server` service starts after it succeeds.
 - When none of these changed, the build is skipped.
-- A failed run leaves the old index and the region database in place, and the server does not start. Check `docker compose logs index`.
+- A failed run leaves the old index in place, and the server does not start. The region database changes only when `prepare` succeeded. Check `docker compose logs index`.
 
 ## Build from source
 

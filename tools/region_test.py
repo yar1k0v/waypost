@@ -566,6 +566,16 @@ def nothing_changed(c):
         check(f"source {name}: kept" in out, f"no line for {name}:\n{out}")
     same(c.requests(start), [], "requests")
     same(c.state(), before, "database and index")
+    # A source with a missing or a cut file is not kept: it comes again, also
+    # when the origin has nothing newer.
+    folders = {name: c.db / entry["folder"] for name, entry in c.manifest().items()}
+    (folders["places"] / "places.geojsonl").unlink()
+    cut = folders["geonames"] / "places.geojsonl"
+    cut.write_bytes(cut.read_bytes()[:-20])
+    good(c.prepare("--refresh"))
+    same(c.requests(start), [("XA.zip", 200), ("places.geojsonl.7z", 200), ("west.osm.pbf", 304)],
+         "requests after the damage")
+    same((len(c.features("places")), len(c.features("geonames"))), (3, 4), "records after the damage")
 
 
 def source_added(c):
@@ -650,6 +660,14 @@ def old_settings(c):
     out = good(old.script(**settings))
     check("index is up to date" in out, f"the second run was not skipped:\n{out}")
     same(old.requests(start), [], "requests of the second run")
+    # A failed build leaves the database. A later run must not build from this old data.
+    old.index.unlink()
+    (old.dir / "file").write_text("", encoding="utf-8")
+    bad(old.script(**settings, INDEX_OUT=old.dir / "file" / "waypost.wpi"))
+    same(len(old.features("places")), 3, "records that the failed run left")
+    old.put_places(PLACES[:2], OLD_DATE + DAY)
+    good(old.script(**settings))
+    same(old.localities(BETWEEN), ["Geonna"], "locality from the newer data")
 
 
 def show(c):
@@ -680,6 +698,13 @@ def secrets_in_errors(c):
         c.region.write_text(text, encoding="utf-8")
         bad(c.prepare(), part)
         bad(c.script(WAYPOST_REGION=c.region), part)
+    # curl reads brackets as a pattern, and shows the address when it is a wrong one.
+    query = f"key={KEY}&data=[out:json]"
+    c.put("query.geojsonl", lines(village(OWNHAM, "Ownham", 1)), query=query, login=LOGIN)
+    c.write(c.osm(), c.geojson("query", f'url = "{c.url("query.geojsonl")}"'))
+    good(c.prepare())
+    c.put("query.geojsonl", b"", query=query, login="reader:another")
+    bad(c.prepare("--refresh"), "query")
     c.write(c.osm(), c.places(), c.geonames())
     # The server refuses the password, then has no such file.
     c.put("XA.zip", b"", login="reader:another")

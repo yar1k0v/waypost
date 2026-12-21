@@ -65,7 +65,9 @@ if [ -f "$out" ] && [ "${REBUILD:-0}" != 1 ] \
     exit 0
 fi
 
-if [ "${REBUILD:-0}" = 1 ]; then
+# With the settings of 0.3.1 every run asks for newer data: a database is there
+# only when an earlier build failed, and it can be old.
+if [ "${REBUILD:-0}" = 1 ] || [ -z "${WAYPOST_REGION:-}" ]; then
     waypost-builder prepare --refresh
 else
     waypost-builder prepare

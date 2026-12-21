@@ -58,11 +58,11 @@ fn prepare_all(
     contents: &[Option<String>],
     refresh: bool,
 ) -> Result<Vec<Entry>> {
-    // A folder that somebody removed counts as not there.
+    // A source with a missing or damaged file counts as not there.
     let old: Vec<&Entry> = db
         .entries
         .iter()
-        .filter(|e| db.path(&e.folder).is_dir())
+        .filter(|e| db.bytes(&e.folder) == e.bytes)
         .collect();
     let mut entries: Vec<Option<Entry>> = vec![None; wanted.len()];
     let mut nothing_new = true;
@@ -200,9 +200,7 @@ fn prepare(
         }
     };
     ensure!(entry.records > 0, "no usable record");
-    for item in fs::read_dir(&path)? {
-        entry.bytes += item?.metadata()?.len();
-    }
+    entry.bytes = db.bytes(&entry.folder);
     Ok(Some(entry))
 }
 

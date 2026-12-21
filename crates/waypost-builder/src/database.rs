@@ -21,6 +21,9 @@ use crate::time::stamp;
 pub const FORMAT: u32 = 1;
 /// The records of a source besides OSM, one GeoJSON feature per line.
 pub const PLACES: &str = "places.geojsonl";
+/// The two files that prep.sh makes from an OSM extract end so.
+pub const STREETS: &str = ".streets.pbf";
+pub const AREAS: &str = ".areas.geojsonseq";
 const MANIFEST: &str = "manifest.json";
 const LOCK: &str = ".lock";
 
@@ -90,10 +93,7 @@ pub struct Database {
 
 enum Manifest {
     Missing,
-    OtherFormat {
-        format: String,
-        folders: Vec<String>,
-    },
+    OtherFormat { format: u64, folders: Vec<String> },
     Read(Vec<Entry>),
 }
 
@@ -102,7 +102,9 @@ impl Database {
     /// interrupted run left.
     pub fn for_prepare(dir: &Path) -> Result<Database> {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        if !dir.join(MANIFEST).exists() && !dir.join(LOCK).exists() {
+        // Before the first write: the folder can belong to another program.
+        let manifest = read_manifest(dir)?;
+        if matches!(manifest, Manifest::Missing) && !dir.join(LOCK).exists() {
             for item in fs::read_dir(dir)? {
                 // A new disk has this folder.
                 ensure!(
@@ -181,8 +183,26 @@ impl Database {
         }
     }
 
+    /// Size of the data of one source, 0 when it cannot be read. Files that
+    /// another program put beside the data do not count.
+    pub fn bytes(&self, folder: &str) -> u64 {
+        let ours = |name: &str| name == PLACES || name.ends_with(STREETS) || name.ends_with(AREAS);
+        let items = fs::read_dir(self.path(folder)).into_iter().flatten();
+        items
+            .flatten()
+            .filter(|item| ours(&item.file_name().to_string_lossy()))
+            .filter_map(|item| Some(item.metadata().ok()?.len()))
+            .sum()
+    }
+
     /// Makes `entries` the content of the database and removes the rest.
     pub fn replace(&mut self, entries: Vec<Entry>) -> Result<()> {
+        // The data goes to the disk before the manifest that names it.
+        for e in entries.iter().filter(|e| !self.folders.contains(&e.folder)) {
+            let path = self.path(&e.folder);
+            sync_folder(&path)
+                .with_context(|| format!("writing {} to the disk", path.display()))?;
+        }
         let tmp = self.dir.join("manifest.json.tmp");
         let write = || -> std::io::Result<()> {
             let mut file = File::create(&tmp)?;
@@ -260,25 +280,25 @@ fn read_manifest(dir: &Path) -> Result<Manifest> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Manifest::Missing),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let damaged = || {
+    let not_ours = || {
         format!(
-            "{} is damaged: remove this folder, then run `prepare`",
+            "{} is damaged or of another program: the region database needs its own folder",
             path.display()
         )
     };
-    let mut manifest: Value = serde_json::from_str(&text).with_context(damaged)?;
+    let mut manifest: Value = serde_json::from_str(&text).with_context(not_ours)?;
+    let format = manifest["format"].as_u64().with_context(not_ours)?;
     let sources = manifest["sources"].take();
-    if manifest["format"] != FORMAT {
+    if format != u64::from(FORMAT) {
         let folders = sources
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|s| Some(s["folder"].as_str()?.to_string()))
             .collect();
-        let format = manifest["format"].to_string();
         return Ok(Manifest::OtherFormat { format, folders });
     }
-    let entries = serde_json::from_value(sources).with_context(damaged)?;
+    let entries = serde_json::from_value(sources).with_context(not_ours)?;
     Ok(Manifest::Read(entries))
 }
 
@@ -293,6 +313,22 @@ fn check_lock(result: Result<(), TryLockError>, dir: &Path) -> Result<()> {
             Err(e).with_context(|| format!("locking the region database {}", dir.display()))
         }
     }
+}
+
+/// Returns when the files of a folder are on the disk, not only in memory.
+fn sync_folder(path: &Path) -> std::io::Result<()> {
+    for item in fs::read_dir(path)? {
+        // Windows does this only for a file that is open for writing.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(item?.path())?;
+        file.sync_all()?;
+    }
+    if cfg!(unix) {
+        File::open(path)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// `<name>.<UTC time>`, as `new_folder` makes it.
@@ -354,6 +390,15 @@ mod tests {
         fs::write(tmp.path().join("photo.jpg"), "x").unwrap();
         let e = Database::for_prepare(tmp.path()).err().unwrap();
         assert!(e.to_string().contains("holds other files"), "{e}");
+        // Many programs have a file with this name.
+        let manifest = tmp.path().join(MANIFEST);
+        for text in [r#"{"name":"app"}"#, r#"{"format":"1"}"#, "[1]", "x"] {
+            fs::write(&manifest, text).unwrap();
+            let e = Database::for_prepare(tmp.path()).err().unwrap();
+            assert!(e.to_string().contains("another program"), "{e}");
+            assert_eq!(fs::read_to_string(&manifest).unwrap(), text);
+            assert!(!tmp.path().join(LOCK).exists());
+        }
     }
 
     #[test]

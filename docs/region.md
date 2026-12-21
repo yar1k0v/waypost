@@ -149,6 +149,7 @@ The rules are stored in the index, so the builder and the server always agree.
 | New entry, other `url` or other `format` | Downloads this source |
 | Own file with other content | Reads this file again |
 | Entry removed | Removes it from the region database and the index |
+| File of the region database missing or cut off | Downloads this source again |
 | No change | Nothing: the index is up to date |
 | New waypost version | Builds a new index. Downloads everything again only when the format of the region database changed; the log says so |
 
@@ -159,7 +160,7 @@ docker compose run --rm -e REBUILD=1 index
 docker compose restart server
 ```
 
-A run that fails changes nothing: the region database and the index stay as they were. This covers a wrong address, a damaged file, and a source without one usable record. A second run on the same database ends at once with an error.
+When `prepare` fails, nothing changes: the region database and the index stay as they were. This covers a wrong address, a damaged file, and a source without one usable record. When `build` fails, the index stays as it was, but the region database already holds the new data. A second run on the same database ends at once with an error.
 
 ## Region database
 
@@ -207,7 +208,11 @@ ogrinfo -so -al GeoJSONSeq:places.geojsonl    # GDAL; QGIS opens the file too
 
 ## Move from the settings of 0.3.1
 
-`PBF_URLS`, `WAYPOST_LANGS` and `SOURCES` still work, and nothing has to change. They keep no region database: every build downloads everything, as before. To move:
+`PBF_URLS` and `WAYPOST_LANGS` still work, and so does `SOURCES` with a file of your own. They keep no region database: every build downloads everything, as before.
+
+⚠ **You must act when `SOURCES` is `/etc/waypost/sources/india.toml` or `/etc/waypost/sources/kazakhstan.toml`.** These files were in the image of 0.3.1 and are gone, so the run stops with an error. Copy the file from [`sources/` of the tag `v0.3.1`](https://github.com/yar1k0v/waypost/tree/v0.3.1/sources), mount it, and point `SOURCES` at your copy, or move its entries into a region file.
+
+To move:
 
 | Before | In the region file |
 |---|---|
@@ -219,7 +224,9 @@ ogrinfo -so -al GeoJSONSeq:places.geojsonl    # GDAL; QGIS opens the file too
 2. Remove the three old settings. Both at the same time are an error that names what to remove.
 3. Put `WORK_DIR` (`/work` in the image) on a volume, so the region database stays between runs. `compose.yaml` does this.
 
-The images no longer hold settings of a country, and `compose.yaml` mounts `region/` instead of `sources/`. If you keep `SOURCES` with this `compose.yaml`, move your file into `region/` and set `SOURCES=/etc/waypost/region/<file>`. The files that came with 0.3.1 are in the git history, under the tag `v0.3.1`.
+The images hold no settings of any country, and `compose.yaml` mounts `region/` instead of `sources/`. To keep `SOURCES` with this `compose.yaml`, put your file, or your copy of a file from 0.3.1, into `region/` and set `SOURCES=/etc/waypost/region/<file>`.
+
+The command line of `waypost-builder` also changed: it has [commands](operations.md) instead of the flags `--out` with prefixes, `--langs`, `--sources`, `--source-dir`, `--print-sources`, `--publish` and `--print-published`.
 
 To go back, set the old settings again and remove `WAYPOST_REGION`.
 

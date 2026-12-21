@@ -146,8 +146,11 @@ pub fn read(
         }
     }
     ensure!(n.kept > 0, "no usable record, {} skipped", n.skipped);
-    // A property that no record has is most likely misspelt.
-    if let Some(field) = &source.fields.id {
+    // A property that no record has is most likely misspelt. In a GeoNames
+    // format nobody wrote the name, and a file in its layout can be without ids.
+    if source.format == Format::Geojson
+        && let Some(field) = &source.fields.id
+    {
         ensure!(
             ids > 0,
             "fields.id: no record has a whole number in \"{field}\""

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::Args;
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -59,6 +60,10 @@ impl Origin {
             }
             (None, Some(file)) => {
                 ensure!(!file.is_empty(), "file is empty");
+                ensure!(
+                    !file.contains("://"),
+                    "file is a web address: it goes into `url`"
+                );
                 Ok(Origin::File(dir.join(file)))
             }
             (Some(_), Some(_)) => bail!("`url` and `file` at the same time: keep one"),
@@ -224,14 +229,6 @@ impl Region {
         let urls =
             urls.context("WAYPOST_REGION is not set: it names the region file (docs/region.md)")?;
         let langs = langs.unwrap_or_else(|| "en".into());
-        let mut osm = Vec::new();
-        for (i, url) in urls.split_whitespace().enumerate() {
-            let table = toml::Table::from_iter([("url".to_string(), url.into())]);
-            osm.push(
-                extract(table, Path::new(""))
-                    .with_context(|| format!("PBF_URLS, address number {}", i + 1))?,
-            );
-        }
         let mut settings = format!("urls={urls} langs={langs}");
         let sources = match sources {
             None => Vec::new(),
@@ -244,6 +241,21 @@ impl Region {
                     .with_context(|| format!("in the settings file {}", path.display()))?
             }
         };
+        // Nobody can set a name here, so every address gets a usable one.
+        let mut names: HashSet<String> = sources.iter().map(|s| s.rule.name.clone()).collect();
+        let mut osm = Vec::new();
+        for (i, url) in urls.split_whitespace().enumerate() {
+            let origin = Origin::new(Some(url.to_string()), None, Path::new(""))
+                .with_context(|| format!("PBF_URLS, address number {}", i + 1))?;
+            let base = default_name(&origin);
+            let base = if usable(&base) { &base } else { "extract" };
+            let (mut name, mut n) = (base.to_string(), 1);
+            while !names.insert(name.clone()) {
+                n += 1;
+                name = format!("{base}-{n}");
+            }
+            osm.push(Extract { name, origin });
+        }
         let languages = langs.split(',').map(str::to_string).collect();
         Region::new(languages, osm, sources, settings)
     }
@@ -332,44 +344,78 @@ fn read(text: &str) -> Result<RegionFile> {
             .filter(|b| **b == b'\n')
             .count()
             + 1;
-        anyhow!("line {line}: {}", without_address(e.message()))
+        let text = text.lines().nth(line - 1).and_then(|l| l.split_once('='));
+        let key = text.map_or("", |(key, _)| key.trim());
+        anyhow!("line {line}: {}", mistake(e.message(), key))
     })
 }
 
-/// Some messages repeat the wrong value.
-pub fn without_address(message: &str) -> &str {
-    if message.contains("://") {
-        "wrong value"
-    } else {
-        message
+/// Reads one entry. An error names the key and what is expected there.
+pub fn convert<T: DeserializeOwned>(table: toml::Table) -> Result<T> {
+    table.try_into().map_err(|e: toml::de::Error| {
+        let text = e.to_string();
+        let key = text.rsplit_once("\nin `").map_or("", |(_, key)| key);
+        let key = key.trim_end().trim_end_matches('`');
+        anyhow!("{}", mistake(e.message(), key))
+    })
+}
+
+/// The message of the parser without the wrong value, which can be an address
+/// with a token. A single word stays: a misspelt key or format.
+fn mistake(message: &str, key: &str) -> String {
+    let word = |text: &str| {
+        let ok = |c: char| c.is_ascii_alphanumeric() || "_-".contains(c);
+        !text.is_empty() && text.chars().all(ok)
+    };
+    // Such as: invalid type: string "...", expected a sequence
+    let mut out = match message.rsplit_once(", expected ") {
+        None => message.to_string(),
+        Some((wrong, expected)) => {
+            let (what, value) = wrong.split_once([':', '`']).unwrap_or((wrong, ""));
+            let (what, value) = (what.trim_end(), value.trim_end_matches('`'));
+            if word(value) {
+                format!("{what} `{value}`, expected {expected}")
+            } else {
+                format!("{what}, expected {expected}")
+            }
+        }
+    };
+    if key.split('.').all(word) {
+        out.push_str(&format!(" (key `{key}`)"));
     }
+    out
 }
 
 /// Names an entry in an error: by its name, or by its position.
 pub fn label(what: &str, table: &toml::Table, i: usize) -> String {
     match table.get("name").and_then(toml::Value::as_str) {
-        Some(name) => format!("{what} \"{name}\""),
-        None => format!("{what} number {}", i + 1),
+        // An address in the wrong place is not a name.
+        Some(name) if !name.contains([':', '/', '?', '@']) => format!("{what} \"{name}\""),
+        _ => format!("{what} number {}", i + 1),
     }
 }
 
 fn extract(table: toml::Table, dir: &Path) -> Result<Extract> {
-    let e: OsmEntry = table
-        .try_into()
-        .map_err(|e: toml::de::Error| anyhow!("{}", without_address(e.to_string().trim())))?;
+    let e: OsmEntry = convert(table)?;
     let origin = Origin::new(e.url, e.file, dir)?;
-    let name = e.name.unwrap_or_else(|| {
-        let file = origin.file_name();
-        file.strip_suffix(".osm.pbf").unwrap_or(&file).to_string()
-    });
-    // The name is the first part of a folder name.
+    let name = e.name.unwrap_or_else(|| default_name(&origin));
     ensure!(
-        !name.is_empty()
-            && !name.starts_with('.')
-            && !name.contains(|c: char| c.is_whitespace() || "/\\:".contains(c)),
+        usable(&name),
         "no usable name: set `name` without spaces, slashes and colons"
     );
     Ok(Extract { name, origin })
+}
+
+fn default_name(origin: &Origin) -> String {
+    let file = origin.file_name();
+    file.strip_suffix(".osm.pbf").unwrap_or(&file).to_string()
+}
+
+/// The name of an extract is the first part of a folder name.
+fn usable(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains(|c: char| c.is_whitespace() || "/\\:".contains(c))
 }
 
 fn folder_of(path: &Path) -> &Path {

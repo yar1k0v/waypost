@@ -15,8 +15,9 @@ set -eu
 
 get() {
     out=$1
-    # curl repeats a timeout and an answer such as 503 by itself.
-    set -- -fsSL --retry 3 -o "$out" \
+    # curl repeats a timeout and an answer such as 503 by itself. Without -g it
+    # reads [ ] { } in an address as a pattern, and prints the address in its error.
+    set -- -gfsSL --retry 3 -o "$out" \
         -w 'code %{http_code}\netag %header{etag}\nlast-modified %header{last-modified}\n'
     if [ -n "${ETAG:-}" ]; then
         set -- "$@" -H "If-None-Match: $ETAG"

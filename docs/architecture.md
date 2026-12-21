@@ -60,7 +60,7 @@ sequenceDiagram
 ```
 
 - The region database holds what the sources say. All rules (order, distance, name patterns, fields, languages) work in `build`, so a changed rule needs no download and no network.
-- Only the manifest says which folders count. It changes once per run, by a rename, after every new source was read. A run that fails leaves database and index as they were.
+- Only the manifest says which folders count. It changes once per run, by a rename, after every new source was read. When `prepare` fails, database and index stay as they were; when `build` fails, only the index does.
 - A refresh sends one request per source: with the stored ETag, else with the stored date. The answer 304 keeps the source.
 - osmium-tool assembles multipolygons and attaches node locations. The Rust builder never holds a planet-size node table.
 - Several countries go into one index: one `[[osm]]` entry each.
