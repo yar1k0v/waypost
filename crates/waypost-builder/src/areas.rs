@@ -14,7 +14,7 @@ use serde_json::Value;
 use waypost_core::format::{BuildSettings, IndexWriter};
 use waypost_core::geo::{LocalFrame, Point};
 use waypost_core::model::{
-    Area, AreaCell, AreaKind, GridCell, GridSpec, NONE, OsmType, PlaceKind, StrRef, sec,
+    Area, AreaCell, AreaKind, GridCell, GridSpec, NONE, OSM, OsmType, PlaceKind, StrRef, sec,
 };
 use waypost_core::pip::{rings_contain, segment_touches_box};
 
@@ -126,8 +126,7 @@ impl Areas {
             Some("relation") => OsmType::Relation,
             _ => OsmType::Way,
         };
-        let area_id = self.areas.len() as u32;
-        self.areas.push(Area {
+        let area = Area {
             name,
             kind: kind as u8,
             level,
@@ -136,10 +135,17 @@ impl Areas {
             km2,
             osm_id,
             osm_type: osm_type as u8,
-            _pad: [0; 7],
-        });
-        self.index_area(area_id, rings);
+            dataset: OSM,
+            _pad: [0; 6],
+        };
+        self.add(area, rings);
         true
+    }
+
+    pub fn add(&mut self, area: Area, rings: Vec<Vec<Point>>) {
+        let id = self.areas.len() as u32;
+        self.areas.push(area);
+        self.index_area(id, rings);
     }
 
     fn index_area(&mut self, area: u32, rings: Vec<Vec<Point>>) {
@@ -258,7 +264,7 @@ impl Areas {
 
 /// Rings (closed, outer rings and holes) and area in km² of a Polygon or
 /// MultiPolygon. Returns `None` for other types or broken coordinates.
-fn parse_geometry(g: &Value) -> Option<(Vec<Vec<Point>>, f64)> {
+pub fn parse_geometry(g: &Value) -> Option<(Vec<Vec<Point>>, f64)> {
     let polys: Vec<&Value> = match g["type"].as_str()? {
         "Polygon" => vec![&g["coordinates"]],
         "MultiPolygon" => g["coordinates"].as_array()?.iter().collect(),

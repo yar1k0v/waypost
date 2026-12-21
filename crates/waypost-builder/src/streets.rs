@@ -9,7 +9,7 @@ use osmpbf::{Element, ElementReader};
 use waypost_core::format::{BuildSettings, IndexWriter};
 use waypost_core::geo::{LocalFrame, Point};
 use waypost_core::model::{
-    Addr, GridBuilder, GridSpec, Interp, NONE, OsmType, PIECE_MAX_SEGMENTS, Piece, Place,
+    Addr, GridBuilder, GridSpec, Interp, NONE, OSM, OsmType, PIECE_MAX_SEGMENTS, Piece, Place,
     PlaceKind, RoadClass, StrRef, Way, sec,
 };
 use waypost_core::pip::segment_touches_box;
@@ -112,6 +112,10 @@ impl Streets {
         Ok(())
     }
 
+    pub fn add_place(&mut self, place: Place) {
+        self.places.push(place);
+    }
+
     fn node(
         &mut self,
         id: i64,
@@ -140,7 +144,8 @@ impl Streets {
                     pt,
                     name,
                     kind: kind as u8,
-                    _pad: [0; 3],
+                    dataset: OSM,
+                    _pad: [0; 2],
                     osm_id: id as u64,
                 });
             }

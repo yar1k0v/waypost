@@ -64,6 +64,8 @@ PBF_URLS=https://download.geofabrik.de/europe/austria-latest.osm.pbf https://dow
 WAYPOST_LANGS=en,de
 ```
 
+Other sources can fill gaps in OSM, for example GeoNames places or postcodes: set `SOURCES` to a settings file, see [docs/sources.md](docs/sources.md).
+
 Extracts: [download.geofabrik.de](https://download.geofabrik.de/). All settings: [docs/operations.md](docs/operations.md#run-with-docker-compose).
 
 ## How it works
@@ -105,6 +107,7 @@ cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo test
 | `crates/waypost-core` | Index format, geometry, exact point-in-polygon, lookups |
 | `crates/waypost-builder` | CLI: prepared OSM extracts → index file |
 | `crates/waypost-server` | HTTP API |
+| `sources/` | Example settings for sources besides OSM |
 | `scripts/` | osmium data preparation and the index build entrypoint |
 | `tools/` | Test point generator and accuracy comparison (Python, stdlib only) |
 | `docker/`, `compose.yaml`, `waypost.env` | Images, compose setup and its settings |
@@ -116,3 +119,11 @@ Releases are automatic. Commits on `main` use [Conventional Commits](https://www
 Code: [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
 Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under the [Open Database License](https://opendatacommons.org/licenses/odbl/). An index built from OSM data is a derived database under the same license.
+
+An index can also hold [other sources](docs/sources.md), each under its own licence. For the example files in `sources/`:
+
+| Source | Licence |
+|---|---|
+| GeoNames | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), credit [GeoNames](https://www.geonames.org) |
+| PMGSY habitations (India): Ministry of Rural Development, 2022, [PMGSY Rural Connectivity Datasets](https://geosadak-pmgsy.nic.in/opendata/) | [Government Open Data License - India](https://data.gov.in/government-open-data-license-india) |
+| LGD village boundaries (India): [Local Government Directory](https://lgdirectory.gov.in) | Check the source's terms before you publish an index that holds them |

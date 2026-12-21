@@ -250,6 +250,8 @@ pub enum PlaceKind {
     Hamlet = 4,
     Suburb = 5,
     Neighbourhood = 6,
+    /// A postcode point of another source. Its name is the postcode.
+    Postcode = 7,
 }
 
 impl PlaceKind {
@@ -275,6 +277,7 @@ impl PlaceKind {
             4 => Hamlet,
             5 => Suburb,
             6 => Neighbourhood,
+            7 => Postcode,
             _ => return None,
         })
     }
@@ -289,6 +292,7 @@ impl PlaceKind {
             Hamlet => 800.0,
             Suburb => 1_500.0,
             Neighbourhood => 600.0,
+            Postcode => 0.0,
         }
     }
 
@@ -306,10 +310,16 @@ pub struct Place {
     pub pt: Point,
     pub name: NameId,
     pub kind: u8,
-    pub _pad: [u8; 3],
-    /// The `place=*` node.
+    /// `OSM`, or the number of another source.
+    pub dataset: u8,
+    pub _pad: [u8; 2],
+    /// The `place=*` node, or the record's code in its source.
     pub osm_id: u64,
 }
+
+/// `dataset` of a place or an area from OSM. Any other value is 1 plus the
+/// position of its source in `Meta::extra`.
+pub const OSM: u8 = 0;
 
 /// Kind of an area polygon.
 #[repr(u8)]
@@ -336,10 +346,13 @@ pub struct Area {
     pub postcode: StrRef,
     /// Area in square kilometres. The smallest matching area of a field wins.
     pub km2: f64,
+    /// The OSM object, or the record's code in its source.
     pub osm_id: u64,
-    /// `OsmType`: a closed way or a multipolygon relation.
+    /// `OsmType`: a closed way or a multipolygon relation. 0 outside OSM.
     pub osm_type: u8,
-    pub _pad: [u8; 7],
+    /// `OSM`, or the number of another source.
+    pub dataset: u8,
+    pub _pad: [u8; 6],
 }
 
 /// One area in one admin grid cell.

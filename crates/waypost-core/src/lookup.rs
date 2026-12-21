@@ -10,7 +10,9 @@ use std::path::Path;
 
 use zerocopy::{FromBytes, Immutable, KnownLayout};
 
-use crate::format::{FormatError, IndexFile, Meta};
+use crate::format::{
+    EXTRA_MAX_DISTANCE_M, ExtraSource, Fills, FormatError, IndexFile, Meta, UseWhen,
+};
 use crate::geo::{LocalFrame, Point, Projection, SCALE, UNITS_PER_HALF_TURN};
 use crate::model::*;
 use crate::pip::crosses;
@@ -62,16 +64,31 @@ pub struct Address<'a> {
     pub country_code: Option<&'a str>,
 }
 
-/// Where an answer comes from: the OSM object that decided the match, and
-/// the OSM data date of the index.
+/// Where an answer comes from: the OSM object or the record of another source
+/// that decided the match, and the OSM data date of the index.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub struct Source<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osm_type: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub osm_id: Option<u64>,
+    /// Name of the source, set instead of the OSM fields when the match does
+    /// not come from OSM.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<&'a str>,
+    /// The record's code in `dataset`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dataset_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data_date: Option<&'a str>,
+}
+
+/// The address field that names the settlement `distance_m` was measured to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DistanceTo {
+    Locality,
+    Suburb,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -82,6 +99,9 @@ pub struct Answer<'a> {
     /// 0 when an area that contains the point decided the match.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub distance_m: Option<f64>,
+    /// Only for `MatchKind::Place`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance_to: Option<DistanceTo>,
     /// Metres from the query to the house that gave the number, under
     /// `HouseMatch::Nearest` only.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,6 +283,16 @@ pub struct Index {
     admin_grid: GridSpec,
 }
 
+/// A record of a source besides OSM, or the OSM place that wins over it.
+struct Extra<'a> {
+    dist: f64,
+    name: &'a str,
+    dataset: u8,
+    id: u64,
+    /// The point is inside the record's outline.
+    inside: bool,
+}
+
 /// Best candidate of one kind: distance and id.
 #[derive(Clone, Copy)]
 struct Best {
@@ -298,6 +328,23 @@ impl Index {
             ));
         }
         let bad = |what: &str| FormatError::Corrupt(format!("{what} out of bounds"));
+        let extra = &self.meta().extra;
+        if extra.len() > u8::MAX as usize {
+            return Err(bad("number of sources"));
+        }
+        for e in extra {
+            if !(e.max_distance_m > 0.0 && e.max_distance_m <= EXTRA_MAX_DISTANCE_M) {
+                return Err(bad(&format!("max_distance_m of source {}", e.name)));
+            }
+            let code = e.country.as_deref().unwrap_or("XX").as_bytes();
+            if code.len() != 2 || !code.iter().all(u8::is_ascii_uppercase) {
+                return Err(FormatError::Corrupt(format!(
+                    "country of source {} is not a two-letter code",
+                    e.name
+                )));
+            }
+        }
+        let dataset_ok = |d: u8| d as usize <= extra.len();
         let n_strings = self.bytes(&self.s.strings).len() as u64;
         let str_ok = |r: StrRef| r.off as u64 + r.len as u64 <= n_strings;
         let n_names = self.view::<NameRec>("names", &self.s.names)?.len();
@@ -353,7 +400,7 @@ impl Index {
             }
         }
         for p in self.view::<Place>("places", &self.s.places)? {
-            if !name_ok(p.name) {
+            if !name_ok(p.name) || !dataset_ok(p.dataset) {
                 return Err(bad("place"));
             }
         }
@@ -362,7 +409,7 @@ impl Index {
             .len() as u64;
         let n_areas = self.view::<Area>("areas", &self.s.areas)?.len();
         for a in self.view::<Area>("areas", &self.s.areas)? {
-            if !name_ok(a.name) || !str_ok(a.postcode) {
+            if !name_ok(a.name) || !str_ok(a.postcode) || !dataset_ok(a.dataset) {
                 return Err(bad("area"));
             }
         }
@@ -716,7 +763,7 @@ impl Index {
         best
     }
 
-    /// Nearest place node whose own radius covers the point.
+    /// Nearest OSM place node whose own radius covers the point.
     fn place_near(&self, f: &LocalFrame, want: fn(PlaceKind) -> bool) -> Option<(f64, &Place)> {
         let places: &[Place] = self.v(&self.s.places);
         let mut best: Option<(f64, f64, &Place)> = None;
@@ -731,7 +778,7 @@ impl Index {
             let Some(kind) = PlaceKind::from_u8(p.kind) else {
                 continue;
             };
-            if !want(kind) {
+            if p.dataset != OSM || !want(kind) {
                 continue;
             }
             let d = f.dist(p.pt);
@@ -741,6 +788,148 @@ impl Index {
             }
         }
         best.map(|(_, d, p)| (d, p))
+    }
+
+    /// The nearest place of one dataset within `max_m` that `keep` accepts.
+    fn nearest_place(
+        &self,
+        f: &LocalFrame,
+        dataset: u8,
+        max_m: f64,
+        keep: impl Fn(&Place) -> bool,
+    ) -> Option<(f64, &Place)> {
+        let places: &[Place] = self.v(&self.s.places);
+        let mut best: Option<(f64, &Place)> = None;
+        for id in self.ids_near(
+            &self.admin_grid,
+            &self.s.place_grid,
+            &self.s.place_ids,
+            f.origin(),
+            max_m,
+        ) {
+            let p = &places[id as usize];
+            if p.dataset != dataset {
+                continue;
+            }
+            let d = f.dist(p.pt);
+            if d <= max_m && best.is_none_or(|(b, _)| d < b) && keep(p) {
+                best = Some((d, p));
+            }
+        }
+        best
+    }
+
+    /// The sources besides OSM to ask, in their order, with their dataset.
+    /// `case` is set for places and `None` for postcodes. `country` is the
+    /// point's country in OSM, if known.
+    fn asked(
+        &self,
+        case: Option<UseWhen>,
+        country: Option<&str>,
+    ) -> impl Iterator<Item = (u8, &ExtraSource)> {
+        (1..=u8::MAX).zip(&self.meta().extra).filter(move |(_, e)| {
+            let asked = match case {
+                Some(c) => e.fills == Fills::Place && e.use_when.contains(&c),
+                None => e.fills == Fills::Postcode,
+            };
+            let abroad = e
+                .country
+                .as_deref()
+                .zip(country)
+                .is_some_and(|(a, b)| a != b);
+            asked && !abroad
+        })
+    }
+
+    /// The first answer of the sources in `asked`: the smallest outline around
+    /// the point, else the nearest point. `outlines` are the areas around the
+    /// point that are not from OSM.
+    fn extra(
+        &self,
+        f: &LocalFrame,
+        case: Option<UseWhen>,
+        country: Option<&str>,
+        outlines: &[&Area],
+        lang: Option<u32>,
+        keep: impl Fn(NameId) -> bool,
+    ) -> Option<Extra<'_>> {
+        for (dataset, e) in self.asked(case, country) {
+            let outline = outlines
+                .iter()
+                .filter(|a| a.dataset == dataset && keep(a.name))
+                // Next to the name of a city or a boundary, the outline of a
+                // town adds nothing.
+                .filter(|a| case == Some(UseWhen::NoPlace) || a.level != PlaceKind::Town as u8)
+                .min_by(|a, b| a.km2.total_cmp(&b.km2));
+            let (dist, name, id) = match outline {
+                Some(a) => (0.0, a.name, a.osm_id),
+                None => match self.nearest_place(f, dataset, e.max_distance_m, |p| keep(p.name)) {
+                    Some((d, p)) => (d, p.name, p.osm_id),
+                    None => continue,
+                },
+            };
+            if let Some(name) = self.name(name, lang) {
+                return Some(Extra {
+                    dist,
+                    name,
+                    dataset,
+                    id,
+                    inside: outline.is_some(),
+                });
+            }
+        }
+        None
+    }
+
+    /// The settlement that another source names in this `case`. A name equal to
+    /// the `locality` that OSM gives says nothing new. An OSM village in reach,
+    /// outranked by a city or a boundary, wins over a point of a source. No
+    /// answer when a village with the name of the `locality` is nearer.
+    fn extra_place(
+        &self,
+        f: &LocalFrame,
+        case: UseWhen,
+        locality: Option<NameId>,
+        country: Option<&str>,
+        outlines: &[&Area],
+        lang: Option<u32>,
+    ) -> Option<Extra<'_>> {
+        let fold = |id: NameId| self.all_names(id).into_iter().map(str::to_lowercase);
+        let known: Vec<String> = locality.into_iter().flat_map(fold).collect();
+        let new = |id: NameId| known.is_empty() || !fold(id).any(|n| known.contains(&n));
+        let mut found = self.extra(f, Some(case), country, outlines, lang, new)?;
+        let village = |k| matches!(k, PlaceKind::Village | PlaceKind::Hamlet);
+        if !found.inside
+            && let Some((dist, p)) = self.place_near(f, village)
+            && new(p.name)
+            && let Some(name) = self.name(p.name, lang)
+        {
+            found = Extra {
+                dist,
+                name,
+                dataset: OSM,
+                id: p.osm_id,
+                inside: false,
+            };
+        }
+        if found.inside || known.is_empty() {
+            return Some(found);
+        }
+        let own_village =
+            |p: &Place| PlaceKind::from_u8(p.kind).is_some_and(village) && !new(p.name);
+        let own_nearer = |dataset: u8, max_m: f64| {
+            outlines
+                .iter()
+                .any(|a| a.dataset == dataset && a.level != PlaceKind::Town as u8 && !new(a.name))
+                || self
+                    .nearest_place(f, dataset, max_m, own_village)
+                    .is_some_and(|(d, _)| d < found.dist)
+        };
+        let nearer = own_nearer(OSM, found.dist)
+            || self
+                .asked(Some(case), country)
+                .any(|(dataset, e)| own_nearer(dataset, e.max_distance_m.min(found.dist)));
+        (!nearer).then_some(found)
     }
 
     /// Areas containing the point, by exact test against the cell's edges.
@@ -775,6 +964,8 @@ impl Index {
         Source {
             osm_type: osm.map(|(t, _)| t.as_str()),
             osm_id: osm.map(|(_, id)| id),
+            dataset: None,
+            dataset_id: None,
             data_date: self.meta().data_date.as_deref(),
         }
     }
@@ -815,7 +1006,15 @@ impl Index {
         // The smallest area that filled a field, and the area that named the locality.
         let mut finest: Option<(f64, (OsmType, u64))> = None;
         let mut locality_area: Option<(OsmType, u64)> = None;
+        // The name of that area, unless it is a village.
+        let mut boundary: Option<NameId> = None;
+        // Areas of the other sources. They fill gaps at the end.
+        let mut outlines: Vec<&Area> = Vec::new();
         for area in self.areas_at(q.pt) {
+            if area.dataset != OSM {
+                outlines.push(area);
+                continue;
+            }
             let name = || self.name(area.name, q.lang);
             let osm = (
                 OsmType::from_u8(area.osm_type).unwrap_or(OsmType::Way),
@@ -838,6 +1037,7 @@ impl Index {
                         2 => {
                             a.locality = name();
                             locality_area = Some(osm);
+                            boundary = Some(area.name);
                         }
                         3 => a.suburb = name(),
                         _ => {
@@ -855,6 +1055,8 @@ impl Index {
                             used = true;
                             a.locality = name();
                             locality_area = Some(osm);
+                            // The boundary of a village is exact enough.
+                            boundary = (k <= PlaceKind::Town).then_some(area.name);
                         }
                     }
                     Some(_) if set(suburb, area.km2) => {
@@ -955,6 +1157,7 @@ impl Index {
                         // addr:place addresses name the settlement instead.
                         if let Some(p) = self.str(ad.place) {
                             a.locality = Some(p);
+                            boundary = None;
                         }
                     }
                     if a.locality.is_none() {
@@ -993,9 +1196,13 @@ impl Index {
             },
         };
 
+        // Only a city reaches further than a town. That far out, its name
+        // alone does not say where the point is.
+        let mut far_city = None;
         if a.locality.is_none()
             && let Some((d, p)) = self.place_near(&f, PlaceKind::is_locality)
         {
+            far_city = (d > PlaceKind::Town.radius_m()).then_some(p.name);
             a.locality = self.name(p.name, q.lang);
             if kind == MatchKind::Place {
                 dist = Some(d);
@@ -1007,13 +1214,67 @@ impl Index {
         {
             a.suburb = self.name(p.name, q.lang);
         }
+        // The other sources fill gaps and never replace a name that OSM has.
+        // A boundary is broad unless the centre of a town is near. The search is
+        // needed only when a source has the case.
+        let no_centre = |_: &NameId| {
+            let sources = &self.meta().extra;
+            let town = |p: &Place| p.kind <= PlaceKind::Town as u8;
+            sources
+                .iter()
+                .any(|e| e.use_when.contains(&UseWhen::InsideBoundary))
+                && self
+                    .nearest_place(&f, OSM, PlaceKind::Town.radius_m(), town)
+                    .is_none()
+        };
+        let case = if a.locality.is_none() {
+            Some((UseWhen::NoPlace, None))
+        } else if a.suburb.is_some() {
+            None
+        } else if far_city.is_some() {
+            Some((UseWhen::FarFromCity, far_city))
+        } else {
+            let broad = boundary.filter(no_centre);
+            broad.map(|_| (UseWhen::InsideBoundary, broad))
+        };
+        let mut other = None;
+        let mut distance_to = DistanceTo::Locality;
+        if let Some((case, locality)) = case
+            && let Some(found) =
+                self.extra_place(&f, case, locality, a.country_code, &outlines, q.lang)
+        {
+            match case {
+                UseWhen::NoPlace => a.locality = Some(found.name),
+                UseWhen::FarFromCity | UseWhen::InsideBoundary => {
+                    a.suburb = Some(found.name);
+                    distance_to = DistanceTo::Suburb;
+                }
+            }
+            if kind == MatchKind::Place {
+                dist = Some(found.dist);
+                osm = (found.dataset == OSM).then_some((OsmType::Node, found.id));
+                other = Some(found);
+            }
+        }
         if kind == MatchKind::Place && a.locality.is_none() {
             (kind, dist, osm) = match finest {
                 Some(_) if a.country.is_some() => (MatchKind::Admin, Some(0.0), finest),
                 _ => (MatchKind::None, None, None),
             };
         }
-        let mut answer = self.finish(kind, dist, a, self.source(osm));
+        if a.postcode.is_none() && kind != MatchKind::None {
+            a.postcode = self
+                .extra(&f, None, a.country_code, &outlines, None, |_| true)
+                .map(|e| e.name);
+        }
+        let mut source = self.source(osm);
+        if let Some(e) = other.filter(|e| e.dataset != OSM) {
+            source.dataset = Some(&self.meta().extra[e.dataset as usize - 1].name);
+            // Some records have no code: 0.
+            source.dataset_id = (e.id != 0).then_some(e.id);
+        }
+        let mut answer = self.finish(kind, dist, a, source);
+        answer.distance_to = (kind == MatchKind::Place).then_some(distance_to);
         if nearest {
             answer.house_distance_m = house_dist.map(|d| (d * 10.0).round() / 10.0);
         }
@@ -1048,6 +1309,7 @@ impl Index {
             kind,
             distance_m: dist.map(|d| (d * 10.0).round() / 10.0),
             display: parts.join(", "),
+            distance_to: None,
             house_distance_m: None,
             address: a,
             source,
@@ -1117,6 +1379,43 @@ mod tests {
     /// it and on another street, a place node, and a country and a city
     /// area that cover the whole test grid cell.
     fn world(dir: &Path) -> Index {
+        world_with(dir, |_, _, _| {})
+    }
+
+    /// The same world after `change` edits its places and areas. `change` also
+    /// gets a function that stores a name.
+    fn world_with(
+        dir: &Path,
+        change: impl FnOnce(&mut Vec<Place>, &mut Vec<Area>, &mut dyn FnMut(&str) -> NameId),
+    ) -> Index {
+        try_world(dir, vec![outlines(), points()], change).unwrap()
+    }
+
+    /// Source 1 of `world_with`.
+    fn outlines() -> ExtraSource {
+        ExtraSource {
+            name: "outlines".into(),
+            fills: Fills::Place,
+            country: None,
+            use_when: vec![UseWhen::NoPlace, UseWhen::FarFromCity],
+            max_distance_m: 2_000.0,
+            attribution: None,
+        }
+    }
+
+    /// Source 2 of `world_with`.
+    fn points() -> ExtraSource {
+        ExtraSource {
+            name: "points".into(),
+            ..outlines()
+        }
+    }
+
+    fn try_world(
+        dir: &Path,
+        extra: Vec<ExtraSource>,
+        change: impl FnOnce(&mut Vec<Place>, &mut Vec<Area>, &mut dyn FnMut(&str) -> NameId),
+    ) -> Result<Index, FormatError> {
         let (lat0, lon0) = (deg(43.0), deg(76.0));
         let at = |north_m: i32, east: i32| Point {
             lat: lat0 + north_m * M,
@@ -1175,11 +1474,12 @@ mod tests {
             addr(at(-4, 15_000), "5", "Other", 1002),
             addr(at(20, 20_000), "12", "Улица Абая", 1003),
         ];
-        let places = [Place {
+        let mut places = vec![Place {
             pt: at(2_000, 0),
             name: village,
             kind: PlaceKind::Village as u8,
-            _pad: [0; 3],
+            dataset: OSM,
+            _pad: [0; 2],
             osm_id: 700,
         }];
         let area = |name, level, cc: &[u8; 2], km2, id| Area {
@@ -1191,12 +1491,16 @@ mod tests {
             km2,
             osm_id: id,
             osm_type: OsmType::Relation as u8,
-            _pad: [0; 7],
+            dataset: OSM,
+            _pad: [0; 6],
         };
-        let areas = [
+        let mut areas = vec![
             area(country, 2, b"KZ", 2.7e6, 1),
             area(city, 8, &[0, 0], 680.0, 2),
         ];
+        change(&mut places, &mut areas, &mut |s| {
+            names.add(strings.add(s), &[])
+        });
 
         let settings = BuildSettings {
             street_cell: 50_000,
@@ -1232,7 +1536,9 @@ mod tests {
         }
         let (addr_grid, addr_ids) = g.finish();
         let mut g = GridBuilder::default();
-        g.insert(ag.key_of(places[0].pt), 0);
+        for (i, p) in places.iter().enumerate() {
+            g.insert(ag.key_of(p.pt), i as u32);
+        }
         let (place_grid, place_ids) = g.finish();
         let cell = |area| AreaCell {
             area,
@@ -1241,11 +1547,11 @@ mod tests {
             edge_n: 0,
             _pad: 0,
         };
-        let area_cells = [cell(0), cell(1)];
+        let area_cells: Vec<AreaCell> = (0..areas.len() as u32).map(cell).collect();
         let area_grid = [GridCell {
             key: ag.key_of(at(0, 0)),
             off: 0,
-            n: 2,
+            n: areas.len() as u32,
             _pad: 0,
         }];
 
@@ -1275,11 +1581,12 @@ mod tests {
         w.add_bytes(sec::STRINGS, &strings.into_bytes()).unwrap();
         w.finish(Meta {
             data_date: Some("2026-11-08T21:21:00Z".into()),
+            extra,
             settings,
             ..Default::default()
         })
         .unwrap();
-        Index::open(&path).unwrap()
+        Index::open(&path)
     }
 
     fn query(idx: &Index, north_m: i32, east: i32) -> Query {
@@ -1314,6 +1621,8 @@ mod tests {
             Source {
                 osm_type: Some("node"),
                 osm_id: Some(1001),
+                dataset: None,
+                dataset_id: None,
                 data_date: Some("2026-11-08T21:21:00Z"),
             }
         );
@@ -1441,6 +1750,457 @@ mod tests {
         };
         let ans = idx.finish(MatchKind::Address, Some(0.0), a, Source::default());
         assert_eq!(ans.display.matches("Астана").count(), 1, "{}", ans.display);
+    }
+
+    fn outline(name: NameId, level: PlaceKind) -> Area {
+        Area {
+            name,
+            kind: AreaKind::Place as u8,
+            level: level as u8,
+            country: [0; 2],
+            postcode: StrRef::EMPTY,
+            km2: 5.0,
+            osm_id: 129,
+            osm_type: 0,
+            dataset: 1,
+            _pad: [0; 6],
+        }
+    }
+
+    #[test]
+    fn other_sources_name_a_village_that_osm_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = world_with(dir.path(), |places, areas, name| {
+            areas.retain(|a| a.level != 8);
+            places[0].name = name("Point");
+            places[0].dataset = 2;
+            areas.push(outline(name("Outline"), PlaceKind::Village));
+        });
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_eq!(a.kind, MatchKind::Place);
+        assert_eq!(a.address.locality, Some("Outline"));
+        assert_eq!(a.distance_m, Some(0.0));
+        assert_eq!(a.source.osm_id, None);
+        assert_eq!(a.source.dataset, Some("outlines"));
+        assert_eq!(a.source.dataset_id, Some(129));
+        // On a named road the road still decides the match.
+        let a = idx.lookup(&query(&idx, 0, 5_000));
+        assert_eq!(a.address.locality, Some("Outline"));
+        assert_eq!(a.source.dataset, None);
+        assert!(a.source.osm_id.is_some());
+
+        // Outside every outline the nearest point answers, up to 2 km.
+        let idx = world_with(dir.path(), |places, areas, name| {
+            areas.retain(|a| a.level != 8);
+            places[0].name = name("Point");
+            places[0].dataset = 2;
+        });
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_eq!(a.address.locality, Some("Point"));
+        assert_eq!(a.source.dataset, Some("points"));
+        let a = idx.lookup(&query(&idx, -1_000, 0));
+        assert_eq!(a.address.locality, None);
+    }
+
+    #[test]
+    fn distance_to_names_the_measured_field() {
+        use DistanceTo::{Locality, Suburb};
+        let dir = tempfile::tempdir().unwrap();
+        // The locality comes from a boundary, then from the nearest OSM place.
+        let idx = world(dir.path());
+        let a = idx.lookup(&query(&idx, -8_000, 0));
+        assert_eq!((a.distance_m, a.distance_to), (Some(0.0), Some(Locality)));
+        let json = serde_json::to_string(&a).unwrap();
+        assert!(json.contains(r#""distance_m":0.0,"distance_to":"locality","#));
+        let a = idx.lookup(&query(&idx, 0, 5_000));
+        assert_eq!((a.kind, a.distance_to), (MatchKind::Address, None));
+        assert!(!serde_json::to_string(&a).unwrap().contains("distance_to"));
+        let idx = world_with(dir.path(), |_, areas, _| areas.retain(|a| a.level != 8));
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert!(a.distance_m > Some(900.0));
+        assert_eq!(a.distance_to, Some(Locality));
+        // No settlement: the match is the country, or nothing.
+        let a = idx.lookup(&query(&idx, -8_000, 0));
+        assert_eq!((a.kind, a.distance_to), (MatchKind::Admin, None));
+        let idx = world_with(dir.path(), |_, areas, _| areas.clear());
+        let a = idx.lookup(&query(&idx, -8_000, 0));
+        assert_eq!((a.kind, a.distance_to), (MatchKind::None, None));
+
+        // OSM has a suburb, another source fills the locality.
+        let idx = world_with(dir.path(), |places, areas, name| {
+            areas.retain(|a| a.level != 8);
+            places[0].kind = PlaceKind::Suburb as u8;
+            areas.push(outline(name("Outline"), PlaceKind::Village));
+        });
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_eq!(a.address.suburb, Some("Ауыл"));
+        assert_eq!(a.address.locality, Some("Outline"));
+        assert_eq!(a.distance_to, Some(Locality));
+
+        // Far from a city, then inside a boundary, a source fills the suburb.
+        for boundary in [false, true] {
+            let extra = ExtraSource {
+                use_when: vec![UseWhen::FarFromCity, UseWhen::InsideBoundary],
+                ..outlines()
+            };
+            let idx = try_world(dir.path(), vec![extra], |places, areas, name| {
+                areas.retain(|a| boundary || a.level != 8);
+                places[0].kind = PlaceKind::City as u8;
+                areas.push(outline(name("Outline"), PlaceKind::Village));
+            })
+            .unwrap();
+            let a = idx.lookup(&query(&idx, -8_000, 0));
+            assert_eq!(a.address.suburb, Some("Outline"));
+            assert_eq!((a.distance_m, a.distance_to), (Some(0.0), Some(Suburb)));
+            // At a house the source still fills the suburb, the match is a house.
+            let a = idx.lookup(&query(&idx, 0, 5_000));
+            assert_eq!((a.kind, a.distance_to), (MatchKind::Address, None));
+        }
+    }
+
+    #[test]
+    fn osm_settlement_wins_over_other_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = world_with(dir.path(), |_, areas, name| {
+            areas.retain(|a| a.level != 8);
+            areas.push(outline(name("Outline"), PlaceKind::Village));
+        });
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_eq!(a.address.locality, Some("Ауыл"));
+        assert_eq!(a.address.suburb, None);
+        assert_eq!(a.source.dataset, None);
+    }
+
+    #[test]
+    fn far_from_a_city_centre_the_village_becomes_the_suburb() {
+        let dir = tempfile::tempdir().unwrap();
+        let far_city = |level: PlaceKind| {
+            world_with(dir.path(), |places, areas, name| {
+                areas.retain(|a| a.level != 8);
+                places[0].name = name("City");
+                places[0].kind = PlaceKind::City as u8;
+                let point = Place {
+                    name: name("Point"),
+                    kind: PlaceKind::Village as u8,
+                    dataset: 2,
+                    pt: Point {
+                        lat: places[0].pt.lat - 11_000 * M,
+                        ..places[0].pt
+                    },
+                    ..places[0]
+                };
+                places.push(point);
+                areas.push(outline(name("Outline"), level));
+            })
+        };
+        let at = |idx: &Index, north_m| {
+            let a = idx.lookup(&query(idx, north_m, 0));
+            (
+                a.address.locality.map(str::to_string),
+                a.address.suburb.map(str::to_string),
+            )
+        };
+        let city = || Some("City".to_string());
+        let idx = far_city(PlaceKind::Village);
+        assert_eq!(at(&idx, -8_000), (city(), Some("Outline".into())));
+        // Near the centre the city's name is enough.
+        assert_eq!(at(&idx, -1_000), (city(), None));
+        // The outline of a town would only repeat the city.
+        let idx = far_city(PlaceKind::Town);
+        assert_eq!(at(&idx, -8_000), (city(), Some("Point".into())));
+    }
+
+    #[test]
+    fn osm_village_in_reach_wins_over_a_point() {
+        // The city is 7 km away, the OSM village 1.0 km and the point
+        // 0.5 km. The city still ranks first: it reaches 15 km.
+        let dir = tempfile::tempdir().unwrap();
+        let idx = world_with(dir.path(), |places, areas, name| {
+            areas.retain(|a| a.level != 8);
+            let base = places[0];
+            let mut add = |place: &str, kind: PlaceKind, dataset: u8, north_m: i32, id| {
+                places.push(Place {
+                    pt: Point {
+                        lat: deg(43.0) + north_m * M,
+                        ..base.pt
+                    },
+                    name: name(place),
+                    kind: kind as u8,
+                    dataset,
+                    osm_id: id,
+                    ..base
+                });
+            };
+            add("City", PlaceKind::City, OSM, -1_000, 1);
+            add("Near", PlaceKind::Village, OSM, -9_000, 2);
+            add("Point", PlaceKind::Village, 2, -8_500, 3);
+            places.remove(0);
+        });
+        let a = idx.lookup(&query(&idx, -8_000, 0));
+        assert_eq!(a.address.locality, Some("City"));
+        assert_eq!(a.address.suburb, Some("Near"));
+        assert_eq!(a.source.osm_id, Some(2));
+        assert_eq!(a.source.dataset, None);
+    }
+
+    #[test]
+    fn the_settings_decide_which_source_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let world = |extra: Vec<ExtraSource>| {
+            try_world(dir.path(), extra, |places, areas, name| {
+                areas.retain(|a| a.level != 8);
+                places[0].name = name("Point");
+                places[0].dataset = 2;
+                areas.push(outline(name("Outline"), PlaceKind::Village));
+            })
+            .unwrap()
+        };
+        let locality = |idx: &Index, north_m| {
+            let a = idx.lookup(&query(idx, north_m, 0));
+            a.address.locality.map(str::to_string)
+        };
+        // A source without the case is not asked.
+        let far_only = ExtraSource {
+            use_when: vec![UseWhen::FarFromCity],
+            ..outlines()
+        };
+        let idx = world(vec![far_only.clone(), points()]);
+        assert_eq!(locality(&idx, 1_000).as_deref(), Some("Point"));
+        // The point is 3 km away: only a longer distance reaches it.
+        assert_eq!(locality(&idx, -1_000), None);
+        let far_reach = ExtraSource {
+            max_distance_m: 5_000.0,
+            ..points()
+        };
+        let idx = world(vec![far_only, far_reach]);
+        assert_eq!(locality(&idx, -1_000).as_deref(), Some("Point"));
+    }
+
+    #[test]
+    fn a_nearer_village_named_like_the_locality_wins() {
+        // Metres from the point to the village with the locality's own name and
+        // to the village Bar of source 2. The own one is from OSM or source 2.
+        let dir = tempfile::tempdir().unwrap();
+        for boundary in [true, false] {
+            for (own, dataset, bar, suburb) in [
+                (100, OSM, 1_900, None),
+                (100, 2, 1_900, None),
+                (1_900, OSM, 100, Some("Bar")),
+                (1_900, 2, 100, Some("Bar")),
+            ] {
+                let rules = |e| ExtraSource {
+                    use_when: vec![UseWhen::FarFromCity, UseWhen::InsideBoundary],
+                    ..e
+                };
+                let extra = vec![rules(outlines()), rules(points())];
+                let idx = try_world(dir.path(), extra, |places, areas, name| {
+                    let base = places[0];
+                    let mut add = |place: &str, kind: PlaceKind, dataset, north_m| {
+                        places.push(Place {
+                            pt: Point {
+                                lat: deg(43.0) + north_m * M,
+                                ..base.pt
+                            },
+                            name: name(place),
+                            kind: kind as u8,
+                            dataset,
+                            ..base
+                        });
+                    };
+                    if !boundary {
+                        areas.retain(|a| a.level != 8);
+                        add("Almaty", PlaceKind::City, OSM, 0);
+                    }
+                    add("Almaty", PlaceKind::Village, dataset, -8_000 - own);
+                    add("Bar", PlaceKind::Village, 2, -8_000 + bar);
+                })
+                .unwrap();
+                let a = idx.lookup(&query(&idx, -8_000, 0));
+                assert_eq!(a.address.locality, Some("Almaty"));
+                assert_eq!(a.address.suburb, suburb, "{boundary} {own} {dataset}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_equal_to_the_city_is_no_suburb() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = world_with(dir.path(), |places, areas, name| {
+            areas.retain(|a| a.level != 8);
+            places[0].name = name("City");
+            places[0].kind = PlaceKind::City as u8;
+            areas.push(outline(name("CITY"), PlaceKind::Village));
+        });
+        let a = idx.lookup(&query(&idx, -8_000, 0));
+        assert_eq!(a.address.locality, Some("City"));
+        assert_eq!(a.address.suburb, None);
+    }
+
+    #[test]
+    fn inside_a_boundary_the_village_becomes_the_suburb() {
+        // The boundary Almaty names the locality everywhere. The town centre
+        // is 2 km north of the origin, the point of source 2 is 9 km south.
+        let dir = tempfile::tempdir().unwrap();
+        let world = |cases: &[UseWhen], osm: AreaKind, outline_name: &str, level: PlaceKind| {
+            let with = |e: ExtraSource| ExtraSource {
+                use_when: cases.to_vec(),
+                ..e
+            };
+            let extra = vec![with(outlines()), with(points())];
+            try_world(dir.path(), extra, |places, areas, name| {
+                places[0].kind = PlaceKind::Town as u8;
+                places.push(Place {
+                    pt: Point {
+                        lat: deg(43.0) - 9_000 * M,
+                        ..places[0].pt
+                    },
+                    name: name("Point"),
+                    kind: PlaceKind::Village as u8,
+                    dataset: 2,
+                    ..places[0]
+                });
+                // As a place area, level 3 is a village.
+                (areas[1].kind, areas[1].level) = match osm {
+                    AreaKind::Place => (osm as u8, PlaceKind::Village as u8),
+                    _ => (osm as u8, 8),
+                };
+                areas.push(outline(name(outline_name), level));
+            })
+            .unwrap()
+        };
+        let at = |idx: &Index, north_m| {
+            let a = idx.lookup(&query(idx, north_m, 0));
+            assert_eq!(a.address.locality, Some("Almaty"));
+            (a.address.suburb.map(str::to_string), a.source.dataset_id)
+        };
+        let rule = [UseWhen::InsideBoundary];
+        let idx = world(&rule, AreaKind::Admin, "Outline", PlaceKind::Village);
+        assert_eq!(at(&idx, -8_000), (Some("Outline".into()), Some(129)));
+        // Within 5 km of the town centre the boundary's name is enough.
+        assert_eq!(at(&idx, -2_000), (None, None));
+        // The outline of a town adds nothing: the point of the next source
+        // answers.
+        let idx = world(&rule, AreaKind::Admin, "Outline", PlaceKind::Town);
+        assert_eq!(at(&idx, -8_000).0.as_deref(), Some("Point"));
+        // An outline of the same name holds the point, the other village is
+        // 1 km away.
+        let idx = world(&rule, AreaKind::Admin, "ALMATY", PlaceKind::Village);
+        assert_eq!(at(&idx, -8_000), (None, None));
+        // The boundary of a village is exact enough.
+        let idx = world(&rule, AreaKind::Place, "Outline", PlaceKind::Village);
+        assert_eq!(at(&idx, -8_000), (None, None));
+        // Without the case nothing changes.
+        let others = [UseWhen::NoPlace, UseWhen::FarFromCity];
+        let idx = world(&others, AreaKind::Admin, "Outline", PlaceKind::Village);
+        assert_eq!(at(&idx, -8_000), (None, None));
+    }
+
+    #[test]
+    fn a_postcode_source_fills_only_a_missing_postcode() {
+        let dir = tempfile::tempdir().unwrap();
+        let codes = ExtraSource {
+            name: "codes".into(),
+            fills: Fills::Postcode,
+            use_when: vec![],
+            ..outlines()
+        };
+        let world = |osm: bool| {
+            try_world(dir.path(), vec![codes.clone()], |places, areas, name| {
+                places.push(Place {
+                    name: name("010000"),
+                    kind: PlaceKind::Postcode as u8,
+                    dataset: 1,
+                    ..places[0]
+                });
+                if osm {
+                    // The postcode of an OSM area: any stored string will do.
+                    areas[1].postcode = StrRef { off: 0, len: 2 };
+                }
+            })
+            .unwrap()
+        };
+        let idx = world(false);
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_eq!(a.address.postcode, Some("010000"));
+        // The match and its source stay with OSM.
+        assert_eq!((a.kind, a.source.dataset), (MatchKind::Place, None));
+        assert_eq!(a.source.osm_id, Some(2));
+        assert_eq!(a.address.locality, Some("Almaty"));
+        let a = idx.lookup(&query(&idx, -1_000, 0));
+        assert_eq!(a.address.postcode, None);
+
+        let idx = world(true);
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_ne!(a.address.postcode, Some("010000"));
+        assert!(a.address.postcode.is_some());
+    }
+
+    #[test]
+    fn a_source_of_another_country_is_not_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let codes = |country: &str| ExtraSource {
+            name: country.to_lowercase(),
+            fills: Fills::Postcode,
+            country: Some(country.into()),
+            use_when: vec![],
+            ..outlines()
+        };
+        // The Russian point is nearer and its source comes first.
+        let world = |country_known: bool| {
+            try_world(dir.path(), vec![codes("RU"), codes("KZ")], |p, a, name| {
+                for (code, dataset, north_m) in [("RU-1", 1, 1_100), ("KZ-1", 2, 1_500)] {
+                    p.push(Place {
+                        pt: Point {
+                            lat: deg(43.0) + north_m * M,
+                            ..p[0].pt
+                        },
+                        name: name(code),
+                        kind: PlaceKind::Postcode as u8,
+                        dataset,
+                        ..p[0]
+                    });
+                }
+                if !country_known {
+                    a[0].country = [0; 2];
+                }
+            })
+            .unwrap()
+        };
+        let idx = world(true);
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_eq!(a.address.country_code, Some("KZ"));
+        assert_eq!(a.address.postcode, Some("KZ-1"));
+        // Without a country in OSM the file order decides.
+        let idx = world(false);
+        let a = idx.lookup(&query(&idx, 1_000, 0));
+        assert_eq!(a.address.country_code, None);
+        assert_eq!(a.address.postcode, Some("RU-1"));
+    }
+
+    #[test]
+    fn a_damaged_source_setting_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let both = || vec![outlines(), points()];
+        for bad in [3, 255] {
+            assert!(try_world(dir.path(), both(), |p, _, _| p[0].dataset = bad).is_err());
+            assert!(try_world(dir.path(), both(), |_, a, _| a[0].dataset = bad).is_err());
+        }
+        assert!(try_world(dir.path(), vec![outlines(); 256], |_, _, _| {}).is_err());
+        for max_distance_m in [0.0, -1.0, EXTRA_MAX_DISTANCE_M + 1.0] {
+            let e = ExtraSource {
+                max_distance_m,
+                ..points()
+            };
+            assert!(try_world(dir.path(), vec![e], |_, _, _| {}).is_err());
+        }
+        for (country, ok) in [("KZ", true), ("Germany", false), ("kz", false), ("", false)] {
+            let e = ExtraSource {
+                country: Some(country.into()),
+                ..points()
+            };
+            let idx = try_world(dir.path(), vec![e], |_, _, _| {});
+            assert_eq!(idx.is_ok(), ok, "{country}");
+        }
     }
 
     #[test]

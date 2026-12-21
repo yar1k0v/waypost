@@ -1,0 +1,14 @@
+# Sources for an index of Kazakhstan.
+# Set SOURCES=/etc/waypost/sources/kazakhstan.toml in waypost.env to use this file.
+# Every key: docs/sources.md
+
+# Settlements of GeoNames. The names are in Latin letters.
+# GeoNames has no postcode file for Kazakhstan.
+[[source]]
+name = "geonames"
+format = "geonames"
+country = "KZ"
+url = "https://download.geonames.org/export/dump/KZ.zip"
+use_when = ["no_place", "far_from_city"]
+max_distance_km = 2
+attribution = "GeoNames (https://www.geonames.org), CC BY 4.0"

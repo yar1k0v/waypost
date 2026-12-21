@@ -31,10 +31,12 @@ curl 'http://127.0.0.1:8088/v1/reverse?lat=46.2044&lon=6.1432&lang=fr'
 |---|---|
 | `match` | `address`, `interpolated`, `street`, `place` (settlement only), `admin` (areas only), `none` |
 | `distance_m` | Metres to the matched road, house or settlement. 0 when an area that contains the point decided the match. Absent for `none` |
+| `distance_to` | Only for `match` `place`: `locality` or `suburb`, the address field that `distance_m` was measured to |
 | `house_distance_m` | Metres to the house that gave `house_number`. Only with `house=nearest`; absent when no house matched |
 | `address.*` | `house_number`, `street`, `road_class`, `suburb`, `locality`, `district`, `state`, `postcode`, `country`, `country_code`; absent fields are omitted |
 | `display` | One-line address |
 | `source` | `osm_type` (`node`, `way`, `relation`) and `osm_id` of the object that decided `match`, plus `data_date` of the index's OSM data. `osm_*` absent for `none` |
+| `source.dataset`, `source.dataset_id` | Set instead of `osm_*` when another source than OSM decided the match: the name of the source in the [settings file](sources.md), and the record's code there (absent when it has none) |
 
 ## POST /v1/reverse/batch
 
@@ -98,7 +100,7 @@ For clients written against the older geocoder contract. They answer in that con
 
 | Endpoint | Answer |
 |---|---|
-| `GET /v1/info` | Index metadata: builder version, build time, sources, data date, settings |
+| `GET /v1/info` | Index metadata: builder version, build time, OSM extracts, data date, settings. `extra` lists the [other sources](sources.md) with their rules and `attribution` |
 | `GET /healthz` | 200 `ok` while the process runs |
 | `GET /readyz` | 200 after the index is loaded and warmed, else 503 |
 | `GET /metrics` | Prometheus text: request counters, `waypost_reverse_seconds` and `waypost_snap_seconds` histograms, `waypost_ready` |

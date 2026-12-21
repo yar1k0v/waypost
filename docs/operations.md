@@ -8,10 +8,11 @@ Settings live in `waypost.env`:
 |---|---|---|
 | `PBF_URLS` | Switzerland | Geofabrik extract URLs, space-separated. Several countries go into one index |
 | `WAYPOST_LANGS` | `en,de,fr,it` | Languages stored besides `name` |
+| `SOURCES` | | Settings file for sources besides OSM, for example `/etc/waypost/sources/india.toml`. See [sources.md](sources.md) |
 | `REBUILD` | `0` | `1` forces a rebuild, for example to pick up fresh OSM data |
 | `WAYPOST_PORT` | `8088` | Host port. Set it in the shell or in `.env`, not in `waypost.env` |
 
-The index rebuilds by itself when `PBF_URLS`, `WAYPOST_LANGS` or the builder image changes.
+The index rebuilds by itself when `PBF_URLS`, `WAYPOST_LANGS`, the `SOURCES` file or the builder image changes.
 
 ```sh
 docker compose up -d                  # first run downloads and builds
@@ -20,7 +21,7 @@ docker compose up -d --force-recreate # after a change in waypost.env
 ```
 
 - The `index` service runs once, then exits. The `server` service starts after it succeeds.
-- The index rebuilds by itself when `PBF_URLS` or `WAYPOST_LANGS` change. Otherwise the build is skipped.
+- When none of these changed, the build is skipped.
 - A failed build leaves the old index in place and the server does not start. Check `docker compose logs index`.
 
 ## Build from source
@@ -38,6 +39,9 @@ cargo run --release -p waypost-server -- --index data/ch.wpi --listen 127.0.0.1:
 |---|---|---|
 | `--out` | | Index file to write |
 | `--langs` | `en` | Languages stored besides `name` |
+| `--sources` | | Settings file for sources besides OSM, see [sources.md](sources.md) |
+| `--source-dir` | | Directory with the unpacked source files, each named as its source (no extension) |
+| `--print-sources` | | Check the settings file, print a line `name url` per source and exit |
 | `--street-cell` | 0.005 | Street grid cell, degrees |
 | `--admin-cell` | 0.05 | Admin grid cell, degrees |
 
@@ -106,4 +110,5 @@ Releases are automatic. Nobody edits `version` or pushes tags by hand.
 | Server killed for memory | Memory limit below index size + 256 MB |
 | Empty addresses in one region | `/v1/info` sources: is that country's extract in the index? |
 | `lang xx is not in this index` | Add the language to `WAYPOST_LANGS` and rebuild |
+| Build fails after a change in the `SOURCES` file | The log names the source and the key or line |
 | Build fails | `docker compose logs index`. The old index stays in place until a build completes |

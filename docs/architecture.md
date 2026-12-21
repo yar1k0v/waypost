@@ -59,6 +59,7 @@ One lookup reads a few grid cells. No locks: the index is immutable and shared b
 | Street | Street grid (0.005°) | Nearest named road within the radius |
 | Houses | Street grid | Nearest address point or interpolated number |
 | Settlement | Admin grid | Nearest `place=*` node when no area names the locality |
+| Other sources | Admin grid | Optional: a village name or a postcode that OSM does not have. See [below](#sources-besides-osm) |
 
 Street rule (`street=hybrid`, default): the nearest road names the street, unless a house is closer than every road (a vehicle parked in a yard). Then that house's street and number win. `street=road` always uses the road and takes a house number only from a house on that road.
 
@@ -71,6 +72,16 @@ Per admin cell the index stores, for each area that touches it, whether the cell
 - Borders are never simplified. Holes and enclaves stay correct.
 - All predicates use integer arithmetic on fixed-point coordinates, so the builder and the server always agree.
 - A fuzz test checks the cell method against a full polygon test on random polygons.
+
+### Sources besides OSM
+
+A settings file can add sources that fill gaps: villages without a name, or missing postcodes. OSM values are never replaced. [sources.md](sources.md) has the settings and the exact rules.
+
+- The builder has one reader per format (`geojson`, `geonames`, `geonames-postal`). Each writes the same places and areas as OSM data, so the lookup does not know formats.
+- A source of places is asked in the cases of its `use_when`: OSM has no locality, only a far city, or only the name of a boundary with no town centre near.
+- `distance_to` in the answer says whether `distance_m` was measured to the locality or to the suburb, because a source can fill either.
+- `dataset` in a place or an area is the number of its source: 0 is OSM, 1 is the first entry of `extra` in the metadata. The rule of each source is stored there too.
+- Outlines of these sources are simplified to 15 m. Admin borders are not.
 
 ### Distances
 
@@ -85,19 +96,19 @@ Coordinates are `i32` in units of 1e-7 degrees. Distances are metres in a local 
 [16..24)  metadata offset (u64)
 [24..32)  metadata length (u64)
 [32..)    sections, each 8-byte aligned
-[meta)    JSON: build settings, sources, data date, section table
+[meta)    JSON: build settings, sources and their rules, data date, section table
 ```
 
 | Section | Records |
 |---|---|
 | `strings`, `names`, `name_alts` | Deduplicated UTF-8 strings and translated names |
 | `nodes`, `ways`, `pieces` | Road geometry; a piece is at most 16 segments of one way |
-| `addrs`, `interps`, `places` | Address points, interpolation ways, settlement nodes |
+| `addrs`, `interps`, `places` | Address points, interpolation ways, settlement and postcode points |
 | `areas`, `area_points`, `area_edges`, `area_cells` | Admin, place and postcode polygons and their per-cell edges |
 | `*_grid`, `*_ids` | Sorted cell tables pointing at record ids |
 
 - Record layouts live in `crates/waypost-core/src/model.rs` and are the file format. A layout change needs a new `FORMAT_VERSION`.
-- Format 3 (current) added the one-way field to ways. Format 2 added the OSM id and type of every address, interpolation, place and area. The server refuses an older format: rebuild the index.
-- `tools/wpi.py` reads formats 1, 2 and 3. The accuracy gate reads the base branch's index with the pull request's tools.
+- Format 4 (current) added the source (`dataset`) of places and areas, and the rules of the sources. Format 3 added the one-way field to ways. Format 2 added the OSM id and type of every address, interpolation, place and area. The server refuses an older format: rebuild the index.
+- `tools/wpi.py` reads formats 1 to 4. The accuracy gate reads the base branch's index with the pull request's tools.
 - The server takes every build setting (cell sizes, languages) from the metadata. It validates all offsets at load, so a damaged file fails at start, never during a request.
 - The builder writes `<file>.tmp` and renames it. A crash never leaves a partial index under the final name.

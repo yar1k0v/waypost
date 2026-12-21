@@ -10,6 +10,7 @@ services:
     env_file: waypost.env
     volumes:
       - index:/index
+      - ./sources:/etc/waypost/sources:ro
 
   server:
     build: { context: ., dockerfile: docker/Dockerfile, target: server }

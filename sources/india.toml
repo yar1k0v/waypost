@@ -1,0 +1,73 @@
+# Sources for an index of India. OSM has many villages there without a name.
+# Set SOURCES=/etc/waypost/sources/india.toml in waypost.env to use this file.
+# Every key: docs/sources.md
+
+# Village boundaries of the Local Government Directory (https://lgdirectory.gov.in),
+# republished as GeoJSON lines. The republisher labels them CC0. Check the
+# terms of the directory itself before you publish an index that holds them.
+[[source]]
+name = "lgd"
+format = "geojson"
+country = "IN"
+url = "https://github.com/ramSeraph/indian_admin_boundaries/releases/download/villages/LGD_Villages.geojsonl.7z"
+use_when = ["no_place", "far_from_city", "inside_boundary"]
+attribution = "Village boundaries: Local Government Directory, Government of India"
+skip_names = [
+    # Forests, also as R.F. (reserved), P F (protected) and F O R E S T.
+    '\bforest',
+    '\b([rp]\W*f|prf)\b',
+    'f\W+o\W+r\W+e\W+s\W+t',
+    # Labels made of landscape words only, such as "Hill Block No 4".
+    '^\W*((area|bed|block|blockno|char|creek|dam|dense|fairly|hill|hills|island|jangle|jungle|lake|limit|mixed|no|null|open|protected|reserve|reserved|reservoir|river|sea|unsurveyed|water|n|c|nc|ii|[0-9]+)\b\W*)+$',
+    # Named rivers, and the area of a city's administration (Nagar Nigam).
+    '\briver$',
+    '\bnagar nigam\b',
+    # Names of a caste or a tribe. The list is not complete.
+    '\b(harijan|harizan|hrijan|girijan|a?adi[vw]ash?i|dalit($|[^o])|madiga|chamraut)',
+    # Kept: Chamaraj..., Chamarayan... (kings), Chamaredd..., Chamardi,
+    # Chamarshi and Chamarthi.
+    '\bchamar($|[^aedst]|a($|[^jy]|y($|[^a]))|e($|[^d])|d($|[^i]|i\w)|s($|[^h])|t($|[^h]))',
+]
+
+[source.fields]
+# The census name, else the name of the Survey of India.
+name = ["vilname11", "vilnam_soi"]
+id = "vil_lgd"
+# Census codes from 800000 on are towns.
+town = { field = "vilcode11", from = 800000 }
+
+# The survey writes long vowels as symbols: DAL\PNAGAR is Dalipnagar.
+[source.fields.replace.vilnam_soi]
+"<" = "A"
+">" = "A"
+'\' = "I"
+"|" = "I"
+"@" = "U"
+"#" = "U"
+"_" = " "
+
+# Habitation points of the rural roads programme, for places outside every
+# named village boundary.
+[[source]]
+name = "pmgsy"
+format = "geojson"
+country = "IN"
+url = "https://github.com/ramSeraph/indian_admin_boundaries/releases/download/habitations/PMGSY_Habitations.geojsonl.7z"
+use_when = ["no_place", "far_from_city", "inside_boundary"]
+max_distance_km = 2
+attribution = "Habitations: Ministry of Rural Development, 2022, PMGSY Rural Connectivity Datasets, Government Open Data License - India"
+skip_names = [
+    '\b(harijan|harizan|hrijan|girijan|a?adi[vw]ash?i|dalit($|[^o])|madiga|chamraut)',
+    '\bchamar($|[^aedst]|a($|[^jy]|y($|[^a]))|e($|[^d])|d($|[^i]|i\w)|s($|[^h])|t($|[^h]))',
+    # Short forms, such as "SC Colony", "S.T. Colony" and "Rampur H W".
+    '\b(s\W*c|s\W+t|b\W*c|[ha]\W*w)\b',
+    # ST in one word can also be Saint: "St. Thomas" stays. Out at the end of
+    # a name, or before a word for a colony, a hamlet or another group.
+    '\bst(\W*$|\W+([ivx0-9]+|and|aroor|basti|bc|calony|cl?n?y|clny|co\w*|end|falia|gramam|hadi|hamlet|houses|indlu|jun|kathitad|keel|kud[iy]|nagar|pad\w*|pall\w*|para|quarters|sc|settlement|standwar|street|thanda|tola|v?ooru|wada)\b)',
+    # Written as one word: "STcolony".
+    '\b[sb]ccol|\bstcol',
+]
+
+[source.fields]
+name = ["HAB_NAME"]
+id = "HAB_ID"

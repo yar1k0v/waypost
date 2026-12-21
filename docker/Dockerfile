@@ -23,15 +23,16 @@ ENV WAYPOST_INDEX=/index/waypost.wpi WAYPOST_LISTEN=0.0.0.0:8080
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/waypost-server"]
 
-# Builder: osmium-tool and the index builder. Writes /index/waypost.wpi.
+# Builder: osmium-tool, 7zip and the index builder. Writes /index/waypost.wpi.
 FROM debian:trixie-20261104-slim AS builder
 RUN apt-get update \
- && apt-get install -y --no-install-recommends osmium-tool curl ca-certificates \
+ && apt-get install -y --no-install-recommends osmium-tool 7zip curl ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --uid 10001 --create-home waypost \
  && mkdir /index && chown 10001 /index
 COPY --from=build /out/waypost-builder /usr/local/bin/waypost-builder
 COPY --chmod=0755 scripts/prep.sh scripts/build-index.sh /usr/local/bin/
+COPY sources /etc/waypost/sources
 USER 10001
 WORKDIR /work
 ENTRYPOINT ["/usr/local/bin/build-index.sh"]

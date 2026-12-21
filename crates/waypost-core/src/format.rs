@@ -26,7 +26,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 pub const MAGIC: [u8; 8] = *b"WAYPOST\0";
 /// Version 2 added OSM ids to addresses, interpolations, places and areas.
 /// Version 3 added the one-way field to ways.
-pub const FORMAT_VERSION: u32 = 3;
+/// Version 4 added the dataset of places and areas.
+pub const FORMAT_VERSION: u32 = 4;
 const HEADER_LEN: u64 = 32;
 const ALIGN: u64 = 8;
 
@@ -69,6 +70,50 @@ pub struct SectionInfo {
     pub elem_size: u32,
 }
 
+/// A source besides OSM and the rule for using it. OSM always comes first.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ExtraSource {
+    /// Answers name the source with this.
+    pub name: String,
+    pub fills: Fills,
+    /// ISO 3166-1 alpha-2 code. The source is not asked for points that OSM
+    /// puts in another country.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    /// The cases in which a source of places is asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub use_when: Vec<UseWhen>,
+    /// A point of the source counts up to this distance.
+    pub max_distance_m: f64,
+    /// Credit that the source's licence asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
+}
+
+/// The address field that a source fills when OSM has none.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Fills {
+    Place,
+    Postcode,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UseWhen {
+    /// OSM names no settlement: the source's place becomes the locality.
+    NoPlace,
+    /// OSM names only a city whose centre is more than 5 km away: the
+    /// source's place becomes the suburb.
+    FarFromCity,
+    /// OSM names the locality only from a boundary around the point, with no
+    /// city or town centre within 5 km: the source's place becomes the suburb.
+    InsideBoundary,
+}
+
+/// The longest `max_distance_m` an index may hold.
+pub const EXTRA_MAX_DISTANCE_M: f64 = 50_000.0;
+
 /// Index metadata, stored as JSON at the end of the file.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Meta {
@@ -81,6 +126,9 @@ pub struct Meta {
     /// Newest OSM replication timestamp among the sources, if known.
     pub data_date: Option<String>,
     pub settings: BuildSettings,
+    /// Sources besides OSM, in the order the lookup asks them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<ExtraSource>,
     pub sections: Vec<SectionInfo>,
 }
 
