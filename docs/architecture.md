@@ -5,6 +5,7 @@
 ```mermaid
 flowchart LR
     geofabrik["Geofabrik<br/>OSM country extracts"]
+    storage[("S3-compatible storage<br/>optional")]
     clients["Client services<br/>(any language)"]
     subgraph waypost["waypost (docker compose)"]
         builder["index<br/>builder image, runs once"]
@@ -14,6 +15,8 @@ flowchart LR
     builder -- "downloads .osm.pbf (HTTPS)" --> geofabrik
     builder -- "writes versioned index" --> store
     server -- "loads index at start" --> store
+    builder -. "publishes a version" .-> storage
+    storage -. "server downloads at start" .-> store
     clients -- "reverse / snap (HTTP)" --> server
 ```
 
@@ -23,6 +26,8 @@ flowchart LR
 | Index volume | Docker volume `index` | Holds `waypost.wpi` and the settings it was built from |
 | waypost-server | `server` service, server image | Memory-maps the index and answers HTTP lookups |
 | waypost-core | Rust library | Index format, geometry and lookups, shared by builder and server |
+| waypost-store | Rust library | Index versions in S3-compatible storage: publish, find the wanted version, checked download, clean-up. Used by builder and server |
+| S3-compatible storage | Optional, outside waypost | Holds the versions `<prefix>/v<format>/<version>.wpi` and `.json` |
 
 ## Index build
 
@@ -46,6 +51,33 @@ sequenceDiagram
 - osmium-tool assembles multipolygons and attaches node locations. The Rust builder never holds a planet-size node table.
 - Several countries go into one index: pass several prefixes to the builder.
 - Switzerland (2026-11-08): about 1 minute of osmium prep, 10 seconds of build, a 369 MB index.
+
+## Index in S3 storage
+
+Optional (`WAYPOST_STORAGE`). The prepare run builds as above, then `waypost-builder --publish` uploads the index as a new version; the server downloads it at start. Settings, rights and rollout: [operations](operations.md#index-in-s3-storage).
+
+```mermaid
+sequenceDiagram
+    participant P as build-index.sh
+    participant O as Storage
+    participant S as Server (start)
+    P->>O: latest version of my format?
+    O-->>P: version, settings_id
+    Note over P: same settings_id and no REBUILD=1: say so, stop
+    P->>P: build (skipped when the local file is current)
+    P->>O: upload index file in parts, then info file
+    P->>O: remove versions beyond the number to keep
+    S->>O: list v<format>/, read the info file
+    O-->>S: version, size, SHA-256
+    Note over S: file on disk with this size: no download
+    S->>O: download in ranges of 8 MiB, check SHA-256
+    S->>S: rename, load, ready, remove other downloads
+```
+
+- A version exists only when its info file exists. The info file is written after the index file, so an upload that is cut off is never seen. Nothing is overwritten, and there is no "latest" marker: the newest name is the latest.
+- The index format stays the same (4). The checksum is in the info file, not in the index. A server reads only versions of its own format, so a newer waypost can publish its format next to the old one.
+- `waypost-store` has blocking calls and its own small tokio runtime; `object_store` talks to the storage. The server uses it only to list, read info files and download.
+- A damaged latest version stops the start. Storage that gives no answer falls back to the newest download on the disk, with a warning. An empty disk then stops the start.
 
 ## Lookup
 

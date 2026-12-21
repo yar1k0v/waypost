@@ -105,12 +105,13 @@ cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo test
 | Path | Contents |
 |---|---|
 | `crates/waypost-core` | Index format, geometry, exact point-in-polygon, lookups |
-| `crates/waypost-builder` | CLI: prepared OSM extracts → index file |
+| `crates/waypost-store` | Index versions in S3-compatible storage: publish, checked download, clean-up |
+| `crates/waypost-builder` | CLI: prepared OSM extracts → index file; publishes it to the storage when asked |
 | `crates/waypost-server` | HTTP API |
 | `sources/` | Example settings for sources besides OSM |
 | `scripts/` | osmium data preparation and the index build entrypoint |
 | `tools/` | Test point generator and accuracy comparison (Python, stdlib only) |
-| `docker/`, `compose.yaml`, `waypost.env` | Images, compose setup and its settings |
+| `docker/`, `compose.yaml`, `compose.storage.yaml`, `waypost.env` | Images, compose setup, the example with S3-compatible storage, and settings |
 
 Releases are automatic. Commits on `main` use [Conventional Commits](https://www.conventionalcommits.org); a `feat`, `fix`, `perf` or breaking commit gets a new `vX.Y.Z` tag and images `ghcr.io/yar1k0v/waypost-server` and `ghcr.io/yar1k0v/waypost-builder`. See [docs/operations.md](docs/operations.md#release).
 

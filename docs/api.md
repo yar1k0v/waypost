@@ -100,9 +100,9 @@ For clients written against the older geocoder contract. They answer in that con
 
 | Endpoint | Answer |
 |---|---|
-| `GET /v1/info` | Index metadata: builder version, build time, OSM extracts, data date, settings. `extra` lists the [other sources](sources.md) with their rules and `attribution` |
+| `GET /v1/info` | Index metadata: builder version, build time, OSM extracts, data date, settings. `extra` lists the [other sources](sources.md) with their rules and `attribution`. `index_version` is the stored version the server serves, for example `20261221T114659Z-8c1d2e3f`; it is left out when the index is a local file (see [operations](operations.md#index-in-s3-storage)) |
 | `GET /healthz` | 200 `ok` while the process runs |
-| `GET /readyz` | 200 after the index is loaded and warmed, else 503 |
+| `GET /readyz` | 200 after the index is loaded and warmed, else 503. Also 503 while the server shuts down |
 | `GET /metrics` | Prometheus text: request counters, `waypost_reverse_seconds` and `waypost_snap_seconds` histograms, `waypost_ready` |
 
 ## Errors

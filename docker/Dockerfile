@@ -14,9 +14,13 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
  && mkdir /out \
  && cp target/release/waypost-server target/release/waypost-builder /out/
 
-# Server: one binary, runs as non-root, reads the index from /index.
+# Server: one binary, runs as non-root, reads the index from /index. With
+# WAYPOST_STORAGE it downloads the index into /index (a volume or emptyDir
+# that uid 10001 can write) and needs the CA certificates for https.
 FROM debian:trixie-20261104-slim AS server
-RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin waypost
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin waypost \
+ && mkdir /index && chown 10001 /index
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /out/waypost-server /usr/local/bin/waypost-server
 USER 10001
 ENV WAYPOST_INDEX=/index/waypost.wpi WAYPOST_LISTEN=0.0.0.0:8080

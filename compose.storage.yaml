@@ -1,0 +1,46 @@
+# Local waypost with the index in S3-compatible storage (SeaweedFS).
+#   docker compose -f compose.yaml -f compose.storage.yaml up -d
+# The index service builds and publishes the index, the server downloads it
+# into its own volume. compose.yaml and waypost.env stay as they are.
+#
+# This is an example: the storage is open (no keys) and has no published
+# port, so only the two services can reach it. For a real storage set
+# WAYPOST_STORAGE and the AWS_* variables instead (docs/operations.md).
+name: waypost
+
+x-storage: &storage
+  WAYPOST_STORAGE: s3://waypost/index
+  AWS_ENDPOINT_URL: http://storage:8333
+  AWS_ALLOW_HTTP: "true"
+  AWS_SKIP_SIGNATURE: "true"
+
+services:
+  storage:
+    image: chrislusf/seaweedfs:4.59
+    environment:
+      S3_BUCKET: waypost
+    volumes:
+      - storage:/data
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8333/waypost?list-type=2"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    restart: unless-stopped
+
+  index:
+    environment: *storage
+    depends_on:
+      storage: { condition: service_healthy }
+
+  server:
+    environment: *storage
+    volumes:
+      - server-index:/index
+    depends_on:
+      index: { condition: service_completed_successfully }
+
+volumes:
+  storage:
+  server-index:

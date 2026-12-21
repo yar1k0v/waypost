@@ -5,6 +5,7 @@
 
 mod areas;
 mod extra;
+mod publish;
 mod sources;
 mod streets;
 mod tags;
@@ -23,7 +24,10 @@ use waypost_core::model::{NameTable, StringTable, sec};
 #[command(version, about = "Builds a waypost index from prepared OSM extracts")]
 struct Args {
     /// Output index file.
-    #[arg(long, required_unless_present = "print_sources")]
+    #[arg(
+        long,
+        required_unless_present_any = ["print_sources", "publish", "print_published"]
+    )]
     out: Option<PathBuf>,
     /// Name languages to store besides `name`, comma-separated.
     #[arg(long, value_delimiter = ',', default_value = "en")]
@@ -44,8 +48,21 @@ struct Args {
     /// Check the settings file, print a line `name url` per source and exit.
     #[arg(long, group = "source_files", requires = "sources")]
     print_sources: bool,
+    /// Publish this finished index as a new version in the storage
+    /// (WAYPOST_STORAGE), print the version and exit. Needs --settings-id.
+    #[arg(long, value_name = "INDEX", requires = "settings_id")]
+    publish: Option<PathBuf>,
+    /// Hash of the build settings, stored with the published version.
+    #[arg(long, requires = "publish")]
+    settings_id: Option<String>,
+    /// Print `<version> <settings_id>` of the latest version of this format in
+    /// the storage (nothing when there is none) and exit.
+    #[arg(long, conflicts_with = "publish")]
+    print_published: bool,
+    #[command(flatten)]
+    storage: publish::StorageArgs,
     /// Prepared extract prefixes, for example data/prep/switzerland-latest.
-    #[arg(required_unless_present = "print_sources")]
+    #[arg(required_unless_present_any = ["print_sources", "publish", "print_published"])]
     inputs: Vec<PathBuf>,
 }
 
@@ -64,6 +81,16 @@ fn open(path: &Path) -> Result<BufReader<File>> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(index) = &args.publish {
+        let id = args
+            .settings_id
+            .as_deref()
+            .context("--settings-id is missing")?;
+        return publish::publish(&args.storage, index, id);
+    }
+    if args.print_published {
+        return publish::print_published(&args.storage);
+    }
     let extra = match &args.sources {
         Some(path) => sources::load(path)?,
         None => Vec::new(),

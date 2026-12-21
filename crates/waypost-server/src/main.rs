@@ -5,28 +5,35 @@
 
 mod compat;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{Query, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use waypost_core::format::FormatError;
 use waypost_core::geo::Point;
 use waypost_core::lookup::{
     self, Answer, DEFAULT_BEARING_TOL_DEG, Heading, Index, MAX_RADIUS_M, Snapped,
 };
+use waypost_store::{Address, Fetched, Storage, StoreError};
 
 /// Most points one batch request may carry.
 pub const MAX_BATCH: usize = 10_000;
 /// Batches up to this size run on the request thread; larger ones in parallel.
 const PARALLEL_FROM: usize = 256;
+/// After SIGTERM the server keeps answering this long before it stops
+/// accepting. Clients on reused connections get `Connection: close` and open
+/// a new one, and a load balancer sees `/readyz` fail and stops sending.
+const DRAIN: Duration = Duration::from_secs(5);
 
 #[derive(Parser)]
 #[command(version, about = "Serves reverse geocoding over a waypost index")]
@@ -37,6 +44,24 @@ struct Args {
     /// Listen address.
     #[arg(long, env = "WAYPOST_LISTEN", default_value = "0.0.0.0:8080")]
     listen: String,
+    /// Get the index from S3-compatible storage, s3://bucket/prefix. The
+    /// download goes beside --index. Credentials come from the AWS_*
+    /// environment variables. Empty: serve the local file.
+    #[arg(
+        long,
+        env = "WAYPOST_STORAGE",
+        value_name = "ADDRESS",
+        hide_env_values = true
+    )]
+    storage: Option<String>,
+    /// Serve this stored version instead of the latest.
+    #[arg(
+        long,
+        env = "WAYPOST_INDEX_VERSION",
+        value_name = "VERSION",
+        hide_env_values = true
+    )]
+    index_version: Option<String>,
 }
 
 #[derive(Default)]
@@ -87,8 +112,13 @@ impl Metrics {
 }
 
 pub struct AppState {
+    /// Version of the index when it came from the storage. Set before `index`.
+    pub index_version: OnceLock<String>,
     pub index: OnceLock<Index>,
     pub metrics: Metrics,
+    /// Set on SIGTERM: every answer then closes its connection, and
+    /// `/readyz` fails.
+    pub draining: AtomicBool,
 }
 
 type St = State<Arc<AppState>>;
@@ -545,15 +575,52 @@ async fn healthz() -> &'static str {
 }
 
 async fn readyz(State(st): St) -> Response {
-    match st.index.get() {
-        Some(_) => "ready".into_response(),
-        None => not_ready(),
+    readiness(
+        st.index.get().is_some(),
+        st.draining.load(Ordering::Acquire),
+    )
+}
+
+/// 200 only for a loaded index on a server that is not shutting down.
+fn readiness(loaded: bool, draining: bool) -> Response {
+    if draining {
+        error(StatusCode::SERVICE_UNAVAILABLE, "shutting down")
+    } else if loaded {
+        "ready".into_response()
+    } else {
+        not_ready()
     }
+}
+
+/// Adds `Connection: close` to every answer once the server is draining.
+/// The flag is read after the handler ran: a request that was being answered
+/// when the signal came must not leave its connection open.
+async fn close_when_draining(State(st): St, req: Request, next: Next) -> Response {
+    let mut res = next.run(req).await;
+    if st.draining.load(Ordering::Acquire) {
+        res.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    res
+}
+
+/// The body of `/v1/info`: the index metadata, in its own field order, then
+/// `index_version` when the index came from the storage.
+#[derive(Serialize)]
+struct InfoBody<'a> {
+    #[serde(flatten)]
+    meta: &'a waypost_core::format::Meta,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index_version: Option<&'a str>,
 }
 
 async fn info(State(st): St) -> Response {
     match st.index.get() {
-        Some(idx) => Json(idx.meta().clone()).into_response(),
+        Some(idx) => Json(InfoBody {
+            meta: idx.meta(),
+            index_version: st.index_version.get().map(String::as_str),
+        })
+        .into_response(),
         None => not_ready(),
     }
 }
@@ -668,21 +735,89 @@ pub fn app(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics))
         // 10k points of about 60 bytes each fit well within 2 MB.
         .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024))
+        // Outermost: it sees the answer of every route and of the layers.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            close_when_draining,
+        ))
         .with_state(state)
+}
+
+/// Makes the wanted version of the index available on the disk, beside
+/// `index_path`, and logs what happened.
+fn fetch_index(
+    address: &Address,
+    index_path: &std::path::Path,
+    chosen: Option<&str>,
+) -> Result<Fetched, StoreError> {
+    let dir = match index_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => std::path::Path::new("."),
+    };
+    let fetched = Storage::open(address)?.fetch(dir, chosen)?;
+    let mb = fetched.size as f64 / 1e6;
+    match (&fetched.fallback, fetched.download) {
+        (Some(reason), _) => eprintln!(
+            "warning: storage gives no answer ({reason}), serving version {} from disk",
+            fetched.version
+        ),
+        (None, Some(took)) => eprintln!(
+            "index version {}: {mb:.1} MB downloaded in {:.1}s",
+            fetched.version,
+            took.as_secs_f64()
+        ),
+        (None, None) => eprintln!(
+            "index version {}: {mb:.1} MB already on disk",
+            fetched.version
+        ),
+    }
+    Ok(fetched)
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    let address = Address::parse(args.storage.as_deref().unwrap_or("")).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    let chosen = args
+        .index_version
+        .clone()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
     let state = Arc::new(AppState {
+        index_version: OnceLock::new(),
         index: OnceLock::new(),
         metrics: Metrics::default(),
+        draining: AtomicBool::new(false),
+    });
+
+    // A signal while the index is still being downloaded or loaded ends the
+    // process at once: the blocking task below cannot be stopped, and the
+    // runtime would wait for it. After ready, the graceful shutdown below
+    // does the work.
+    let early = state.clone();
+    tokio::spawn(async move {
+        termination().await;
+        if early.index.get().is_none() {
+            eprintln!("shutting down before the index was ready");
+            std::process::exit(0);
+        }
     });
 
     // Load in the background: /healthz answers at once, /readyz after warm-up.
     let st = state.clone();
     let path = args.index.clone();
     tokio::task::spawn_blocking(move || {
+        // With a storage the file comes from the download, beside `path`.
+        let fetched = address.as_ref().map(|a| {
+            fetch_index(a, &path, chosen.as_deref()).unwrap_or_else(|e| {
+                eprintln!("cannot get the index: {e}");
+                std::process::exit(1);
+            })
+        });
+        let path = fetched.as_ref().map_or(path, |f| f.path.clone());
         let t = Instant::now();
         match Index::open(&path) {
             Ok(idx) => {
@@ -695,10 +830,27 @@ async fn main() {
                     m.sources,
                     m.data_date
                 );
+                if let Some(f) = &fetched {
+                    let _ = st.index_version.set(f.version.clone());
+                }
                 let _ = st.index.set(idx);
+                // Ready: the other downloads are not needed any more.
+                if let Some(f) = &fetched
+                    && let Some(dir) = f.path.parent().and_then(|p| p.parent())
+                    && let Err(e) = waypost_store::remove_others(dir, &f.path)
+                {
+                    eprintln!("could not remove older downloads: {e}");
+                }
             }
             Err(e) => {
                 eprintln!("cannot open index {}: {e}", path.display());
+                // A download whose file itself is bad (format, corrupt) is
+                // removed, so the next start downloads it again. Never on an
+                // I/O error, and never a file that is served as a fallback.
+                let bad_file = !matches!(e, FormatError::Io(_));
+                if bad_file && fetched.as_ref().is_some_and(|f| f.fallback.is_none()) {
+                    let _ = std::fs::remove_file(&path);
+                }
                 std::process::exit(1);
             }
         }
@@ -711,15 +863,34 @@ async fn main() {
             std::process::exit(1);
         });
     eprintln!("listening on {}", args.listen);
-    axum::serve(listener, app(state))
-        .with_graceful_shutdown(shutdown_signal())
+    axum::serve(listener, app(state.clone()))
+        .with_graceful_shutdown(shutdown_signal(state))
         .await
         .expect("server failed");
 }
 
+/// Resolves on Ctrl+C or SIGTERM, and says so in the log. After SIGTERM with
+/// the index ready it first drains: the server keeps answering for `DRAIN`,
+/// with `Connection: close` and a failing `/readyz`. Ctrl+C does not wait.
+/// (SIGTERM before the index is ready ends the process in `main`.)
+async fn shutdown_signal(state: Arc<AppState>) {
+    let stop = termination().await;
+    eprintln!("shutting down");
+    if matches!(stop, Stop::Term) && state.index.get().is_some() {
+        state.draining.store(true, Ordering::Release);
+        tokio::time::sleep(DRAIN).await;
+    }
+}
+
+/// What ended the wait in `termination`.
+enum Stop {
+    CtrlC,
+    Term,
+}
+
 /// Resolves on Ctrl+C or SIGTERM. The server runs as PID 1 in its container,
 /// where SIGTERM (`docker stop`, a Kubernetes rollout) is ignored unless handled.
-async fn shutdown_signal() {
+async fn termination() -> Stop {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
     };
@@ -736,10 +907,9 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! {
-        _ = ctrl_c => {}
-        _ = term => {}
+        _ = ctrl_c => Stop::CtrlC,
+        _ = term => Stop::Term,
     }
-    eprintln!("shutting down");
 }
 
 #[cfg(test)]
@@ -749,11 +919,17 @@ mod tests {
     use axum::http::Request;
     use tower::ServiceExt;
 
-    fn empty() -> Router {
+    fn router(draining: bool) -> Router {
         app(Arc::new(AppState {
+            index_version: OnceLock::new(),
             index: OnceLock::new(),
             metrics: Metrics::default(),
+            draining: AtomicBool::new(draining),
         }))
+    }
+
+    fn empty() -> Router {
+        router(false)
     }
 
     async fn status(r: Router, req: Request<Body>) -> StatusCode {
@@ -773,6 +949,39 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(status(empty(), get("/metrics")).await, StatusCode::OK);
+    }
+
+    /// SC_IDX_2: a draining server closes every connection after its answer
+    /// and fails `/readyz`; a server that is not draining does neither.
+    #[tokio::test]
+    async fn sc_idx_2_draining_closes_connections() {
+        let get = |u: &str| Request::get(u).body(Body::empty()).unwrap();
+        for u in ["/healthz", "/readyz", "/v1/info", "/metrics"] {
+            let res = router(true).oneshot(get(u)).await.unwrap();
+            assert_eq!(
+                res.headers().get(header::CONNECTION),
+                Some(&HeaderValue::from_static("close")),
+                "draining {u}"
+            );
+            let res = router(false).oneshot(get(u)).await.unwrap();
+            assert!(res.headers().get(header::CONNECTION).is_none(), "{u}");
+        }
+        // Liveness stays up while draining.
+        assert_eq!(status(router(true), get("/healthz")).await, StatusCode::OK);
+        assert_eq!(
+            status(router(true), get("/readyz")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        // A loaded index cannot be built here: check the rule itself.
+        assert_eq!(readiness(true, false).status(), StatusCode::OK);
+        assert_eq!(
+            readiness(true, true).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            readiness(false, false).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]

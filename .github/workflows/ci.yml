@@ -37,3 +37,33 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # Index storage: the real script and binaries publish to and download from
+  # an S3-compatible server that is not Amazon's (tools/storage_test.py).
+  # The key is the commit SHA: it protects nothing, the storage lives only for this job.
+  storage:
+    runs-on: ubuntu-24.04
+    services:
+      seaweedfs:
+        image: chrislusf/seaweedfs:4.59
+        env:
+          AWS_ACCESS_KEY_ID: waypost
+          AWS_SECRET_ACCESS_KEY: ${{ github.sha }}
+          S3_BUCKET: waypost
+        ports:
+          - 8333:8333
+    env:
+      AWS_ENDPOINT_URL: http://127.0.0.1:8333
+      AWS_ALLOW_HTTP: "true"
+      AWS_ACCESS_KEY_ID: waypost
+      AWS_SECRET_ACCESS_KEY: ${{ github.sha }}
+      AWS_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends osmium-tool
+      - run: cargo build --locked
+      # A disk of 4 KB for the scenario "the disk is too small".
+      - run: sudo mkdir /small && sudo mount -t tmpfs -o size=4k,uid=$(id -u) tmpfs /small
+      - run: python3 tools/storage_test.py --bin target/debug --small-dir /small

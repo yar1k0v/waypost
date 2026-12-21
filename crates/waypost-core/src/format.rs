@@ -235,11 +235,17 @@ pub struct IndexFile {
 
 impl IndexFile {
     pub fn open(path: impl AsRef<Path>) -> Result<IndexFile, FormatError> {
-        let file = File::open(path)?;
+        Self::from_file(&File::open(path)?)
+    }
+
+    /// Maps and validates an index file that is already open, so the caller
+    /// can read everything from one file even when another process replaces
+    /// the path meanwhile.
+    pub fn from_file(file: &File) -> Result<IndexFile, FormatError> {
         // SAFETY: the index is immutable once written. The writer renames a
         // complete file into place and never writes an existing index, so the
         // mapped bytes do not change while this process maps them.
-        let map = unsafe { Mmap::map(&file)? };
+        let map = unsafe { Mmap::map(file)? };
         Self::from_map(map)
     }
 

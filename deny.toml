@@ -1,6 +1,11 @@
 # cargo-deny: run by the `deny` job in .github/workflows/ci.yml.
 # Local run: cargo deny check
 
+[graph]
+# Only the platforms we build for; the TLS crates of object_store bring
+# licences that only wasm targets need.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
 [advisories]
 version = 2
 yanked = "deny"
@@ -9,6 +14,10 @@ ignore = [
     # osmpbf never calls the affected advise_range or flush_range functions.
     # Remove when osmpbf moves to memmap2 >= 0.9.11.
     { id = "RUSTSEC-2026-0186", reason = "affected functions unused by osmpbf" },
+    # chrono is marked unmaintained (a notice, no known hole). object_store
+    # needs it (waypost-store) and has no setting to drop it.
+    # Remove when object_store drops chrono.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained notice only; required by object_store" },
 ]
 
 [licenses]
@@ -20,6 +29,7 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
+    "ISC",
     "MIT",
     "Unicode-3.0",
     "Unlicense",
