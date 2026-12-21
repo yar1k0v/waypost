@@ -1,6 +1,6 @@
 # Your region
 
-waypost needs one file from you, the **region file**: which OSM extracts, which languages, and optionally other sources that fill gaps in OSM. From it waypost makes two things:
+waypost needs one file from you, the **region file**: which OSM extracts, which languages, and optionally other sources that fill gaps in OSM and rules for landmarks. From it waypost makes two things:
 
 | Step | Reads | Writes |
 |---|---|---|
@@ -67,7 +67,7 @@ OSM is always the first source, and its names are never replaced. It can have ga
 | `name` | yes | | `a-z`, `0-9`, `_` and `-`. Answers show it as `source.dataset`. Not `osm`, and not the name of another entry |
 | `format` | yes | | `geojson`, `geonames` or `geonames-postal`, see [Formats](#formats) |
 | `url` or `file` | yes, one of them | | A web address, or a path on your disk. Plain file, `.gz`, `.zip` or `.7z`. An archive must hold one data file; a `readme.txt` beside it is ignored |
-| `fills` | no | from the format | `place` or `postcode`. GeoJSON can fill either, the default is `place` |
+| `fills` | no | from the format | `place` or `postcode`. GeoJSON can fill either, the default is `place`. `landmark` has other keys, see [Landmarks](#landmarks) |
 | `country` | no | any | ISO 3166-1 alpha-2 code in capitals, such as `DE`. The source is not asked for a point that OSM puts in another country. When OSM does not know the country, it is asked. See the note on territories below |
 | `use_when` | no | `["no_place"]` | For places: one or more of `no_place`, `far_from_city` and `inside_boundary`, see [When a source is used](#when-a-source-is-used) |
 | `max_distance_km` | no | 2 | A point of the source counts up to this distance. Over 0, at most 50. Outlines ignore it |
@@ -87,6 +87,83 @@ OSM is always the first source, and its names are never replaced. It can have ga
 ⚠ Use single quotes for patterns with a backslash: `'\bforest'`.
 
 The run fails when no record has a number in the `id` or `town` property: the name is most likely misspelt.
+
+### Landmarks
+
+A landmark is a named object near the point, such as a fuel station or a hospital. An answer can name the nearest one beside the address, when the request [asks for it](api.md#landmarks). `[landmarks]` switches this on and holds all the rules. Without it nothing changes.
+
+```toml
+[landmarks]
+skip_names = ['^dr\b']
+rename = [{ find = '^acme( fuel)?$', to = 'Acme petrol pump' }]
+
+[[landmarks.class]]
+name = "hospital"
+osm = ["amenity=hospital"]
+when_name = '\b(district|general)\b'
+max_distance_km = 1
+
+[[landmarks.class]]
+name = "hospital"
+osm = ["amenity=hospital", "amenity=clinic"]
+max_distance_km = 0.5
+generic = '^(hospital|clinic)$'
+add_word = { word = "hospital", unless = 'hospital|clinic' }
+
+[[landmarks.class]]
+name = "fuel"
+osm = ["amenity=fuel"]
+osm_name = ["brand", "name"]
+max_distance_km = 0.5
+
+[[source]]
+name = "facilities"
+format = "geojson"
+fills = "landmark"
+file = "facilities.geojsonl"
+fields = { name = ["title"] }
+classes = [{ class = "hospital", match = 'hospital|clinic' }, { class = "fuel", match = 'fuel' }]
+```
+
+| Key in `[landmarks]` | Required | Meaning |
+|---|---|---|
+| `rename` | no | List of `{ find, to }`, used in this order. `find` is a regular expression |
+| `skip_names` | no | Regular expressions. An object whose name matches one is left out |
+| `[[landmarks.class]]` | yes, 1 to 64 | The classes, see below. The first entry that fits an object counts |
+
+| Key in `[[landmarks.class]]` | Required | Default | Meaning |
+|---|---|---|---|
+| `name` | yes | | Requests and answers use it. Not `all`, and without a comma. A name can come again with other rules, as `hospital` above |
+| `max_distance_km` | yes | | A landmark counts up to this distance. Over 0, at most 1 |
+| `osm` | no | | OSM tags as `key=value`. One of them is enough. Without it the class is for other sources only |
+| `osm_name` | no | `["name"]` | OSM tags with the name. The first one with a usable name counts. For each, the first of the `languages` is asked first (`name:en`, then `name`) |
+| `when_name` | no | | Regular expression that the name must match |
+| `generic` | no | | Regular expression for names that say only the class. Such a landmark counts only for points in its own village |
+| `add_word` | no | | `{ word, unless }`: puts `word` after a name that does not match `unless`. "Kandru" becomes "Kandru hospital" |
+
+A name goes through these steps: cleaning (as for places, and names in small letters get capitals), `rename`, `skip_names`, the class, `add_word`. In all patterns upper and lower case are the same. Cleaning also turns `XYZ` into `Xyz`: `rename` can turn it back.
+
+A `[[source]]` with `fills = "landmark"` adds landmarks that OSM does not have:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name`, `url` or `file`, `attribution` | as for [other sources](#other-sources) | The same meaning |
+| `format` | yes | `geojson`, and only its points are used |
+| `fields.name` | yes | List of properties. The first one with a usable name counts |
+| `classes` | yes | List of `{ class, match }`. The first `match` that fits the name gives the class. A name that fits none is left out |
+
+- A record of such a source goes when OSM or an earlier source has the same class within 300 m, or the same class and name within 2 km.
+- An outline in OSM counts with its centre.
+- The region database holds the OSM objects that have a `name` or a `brand` and one of these tags. A class with another tag is an error.
+
+| Tag | Values |
+|---|---|
+| `aeroway`, `amenity`, `building`, `craft`, `emergency`, `healthcare`, `historic`, `industrial`, `leisure`, `man_made`, `military`, `office`, `public_transport`, `shop`, `tourism` | all |
+| `barrier` | `border_control`, `toll_booth` |
+| `highway` | `bus_stop`, `rest_area`, `services`, `toll_gantry` |
+| `landuse` | `commercial`, `industrial`, `military`, `port`, `quarry`, `religious`, `retail` |
+| `natural` | `peak` |
+| `railway` | `halt`, `station`, `subway_entrance`, `tram_stop` |
 
 ### Your own files
 
@@ -145,7 +222,7 @@ The rules are stored in the index, so the builder and the server always agree.
 
 | Your change | What the next run does |
 |---|---|
-| Order, `use_when`, `country`, distance, `skip_names`, `fields`, languages, credit or name of a source | Downloads nothing, builds a new index |
+| Order, `use_when`, `country`, distance, `skip_names`, `fields`, languages, any rule for landmarks, credit or name of a source | Downloads nothing, builds a new index |
 | New entry, other `url` or other `format` | Downloads this source |
 | Own file with other content | Reads this file again |
 | Entry removed | Removes it from the region database and the index |
@@ -164,14 +241,15 @@ When `prepare` fails, nothing changes: the region database and the index stay as
 
 ## Region database
 
-A folder of plain files, format 1. With docker compose it is in the volume `work`; the setting `WAYPOST_REGION_DB` moves it.
+A folder of plain files, format 2. waypost 0.4.0 made format 1, without the landmark files: the first run of a newer version downloads everything again. With docker compose it is in the volume `work`; the setting `WAYPOST_REGION_DB` moves it.
 
 ```text
 manifest.json
 <name>.<UTC time>/        one folder per source
-    *.streets.pbf         OSM extract: roads, houses and place points, all tags
-    *.areas.geojsonseq    OSM extract: boundaries and place outlines
-    places.geojsonl       other source: one GeoJSON feature per line, WGS 84
+    *.streets.pbf             OSM extract: roads, houses and place points, all tags
+    *.areas.geojsonseq        OSM extract: boundaries and place outlines
+    *.landmarks.geojsonseq    OSM extract: named objects for landmarks, all tags
+    places.geojsonl           other source: one GeoJSON feature per line, WGS 84
 ```
 
 - `places.geojsonl` holds all records with all properties as the source wrote them, also codes, parent names and other names that waypost does not use.
@@ -186,7 +264,7 @@ manifest.json
 | `address_sha256`, `content_sha256` | How waypost knows the source again. The second is for own files |
 | `etag`, `last_modified` | What the web server said about the version |
 | `data_date`, `prepared_at` | Date of the data when known, and time of the run |
-| `records`, `bytes` | Number of records, also those that the rules leave out, and size on the disk |
+| `records`, `bytes` | Number of records, also those that the rules leave out, and size on the disk. An OSM extract is counted without its landmarks |
 | `attribution` | Credit |
 
 ### Look inside
@@ -208,7 +286,7 @@ ogrinfo -so -al GeoJSONSeq:places.geojsonl    # GDAL; QGIS opens the file too
 
 ## Move from the settings of 0.3.1
 
-`PBF_URLS` and `WAYPOST_LANGS` still work, and so does `SOURCES` with a file of your own. They keep no region database: every build downloads everything, as before.
+`PBF_URLS` and `WAYPOST_LANGS` still work, and so does `SOURCES` with a file of your own. Landmarks need a region file. They keep no region database: every build downloads everything, as before.
 
 ⚠ **You must act when `SOURCES` is `/etc/waypost/sources/india.toml` or `/etc/waypost/sources/kazakhstan.toml`.** These files were in the image of 0.3.1 and are gone, so the run stops with an error. Copy the file from [`sources/` of the tag `v0.3.1`](https://github.com/yar1k0v/waypost/tree/v0.3.1/sources), mount it, and point `SOURCES` at your copy, or move its entries into a region file.
 

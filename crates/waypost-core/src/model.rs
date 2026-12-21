@@ -36,6 +36,10 @@ pub mod sec {
     pub const AREA_EDGES: &str = "area_edges";
     pub const AREA_CELLS: &str = "area_cells";
     pub const AREA_GRID: &str = "area_grid";
+    /// Only in an index with landmarks, these three.
+    pub const LANDMARKS: &str = "landmarks";
+    pub const LANDMARK_GRID: &str = "landmark_grid";
+    pub const LANDMARK_IDS: &str = "landmark_ids";
 }
 
 /// Kind of an OSM object, stored as `u8` in records.
@@ -355,6 +359,24 @@ pub struct Area {
     pub _pad: [u8; 6],
 }
 
+/// A named object that says where a point is, such as a fuel station.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
+pub struct Landmark {
+    pub pt: Point,
+    pub name: NameId,
+    /// Position in `LandmarkMeta::classes`.
+    pub class: u8,
+    /// `OSM`, or 1 plus the position in `LandmarkMeta::sources`.
+    pub dataset: u8,
+    /// `GENERAL_NAME` or 0.
+    pub flags: u8,
+    pub _pad: u8,
+}
+
+/// The name of the landmark says only its class, such as "Hospital".
+pub const GENERAL_NAME: u8 = 1;
+
 /// One area in one admin grid cell.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout)]
@@ -560,6 +582,7 @@ mod tests {
         assert_eq!(size_of::<Area>(), 40);
         assert_eq!(size_of::<AreaCell>(), 24);
         assert_eq!(size_of::<GridCell>(), 24);
+        assert_eq!(size_of::<Landmark>(), 16);
     }
 
     #[test]

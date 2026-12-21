@@ -31,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
+import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,8 +75,17 @@ def osm_country(base, west, name, code, town, town_de, road):
         node(20, 10.001, lon),
         node(21, 10.001, lon + 0.005),
         node(30, 10.0012, lon + 0.0025, tag("addr:housenumber", "5") + tag("addr:street", road)),
+        # Landmarks: 220 m and 610 m north of the house, and one 1.9 km north of Kandru.
+        node(40, 10.003, lon + 0.0025, tag("amenity", "fuel") + tag("name", "Roadside") + tag("brand", "ACME")),
+        node(41, 9.937, west + 0.02, tag("amenity", "clinic") + tag("name", "Clinic")),
+        node(42, 10.0063, lon + 0.0023),
+        node(43, 10.0063, lon + 0.0027),
+        node(44, 10.0067, lon + 0.0027),
+        node(45, 10.0067, lon + 0.0023),
         f'<way id="{base + 1}" version="1">{refs(1, 2, 3, 4, 1)}</way>',
         f'<way id="{base + 2}" version="1">{refs(20, 21)}{tag("highway", "residential")}{tag("name", road)}</way>',
+        f'<way id="{base + 3}" version="1">{refs(42, 43, 44, 45, 42)}{tag("building", "yes")}'
+        + tag("amenity", "hospital") + tag("name", f"{town} general hospital".upper()) + "</way>",
         f'<relation id="{base + 1}" version="1"><member type="way" ref="{base + 1}" role="outer"/>',
         tag("type", "boundary") + tag("boundary", "administrative") + tag("admin_level", "2"),
         tag("name", name) + tag("ISO3166-1:alpha2", code),
@@ -98,6 +108,39 @@ PLACES = [
     village(KANDRU, "Kandru", "4711", parent_code="47", parent_name="Upper Kandria", other_names="Kandrou;Old Kandru"),
     village(TWINHAM, "Twinham", "4712", parent_code="47", parent_name="Upper Kandria", other_names=None),
     village((10.08, 9.92), "Ordella", "4801", parent_code="48", parent_name="Ordelland", other_names=None),
+]
+
+
+LANDMARKS = r"""
+[landmarks]
+skip_names = ['^dr\b']
+rename = [{ find = '^acme$', to = 'Acme petrol pump' }]
+
+[[landmarks.class]]
+name = "hospital"
+osm = ["amenity=hospital"]
+when_name = '\bgeneral\b'
+max_distance_km = 1
+
+[[landmarks.class]]
+name = "hospital"
+osm = ["amenity=hospital", "amenity=clinic"]
+max_distance_km = 0.6
+generic = '^(hospital|clinic)$'
+
+[[landmarks.class]]
+name = "fuel"
+osm = ["amenity=fuel"]
+osm_name = ["brand", "name"]
+max_distance_km = 0.5
+"""
+FACILITIES = [
+    village((9.9185, 9.92), "KANDRU CLINIC", 1),
+    # 60 m from the fuel station of OSM.
+    village((10.0035, 10.0025), "Other fuel", 2),
+    village((9.92, 10.003), "Ownham fuel", 3),
+    village(TWINHAM, "Dr Example Clinic", 4),
+    village(FERNWICK, "Fernwick school", 5),
 ]
 
 
@@ -310,6 +353,17 @@ class Case:
         return ('[[source]]\nname = "geonames"\nformat = "geonames"\n'
                 f'url = "{self.url("XA.zip")}"\nattribution = "Invented geonames"\n')
 
+    def facilities(self):
+        """Another source of landmarks, with the rules for all of them."""
+        return ('[[source]]\nname = "facilities"\nformat = "geojson"\nfills = "landmark"\n'
+                f'url = "{self.url("facilities.geojsonl")}"\nattribution = "Invented facilities"\n'
+                'fields = { name = ["title"] }\n'
+                "classes = [{ class = \"hospital\", match = 'clinic' }, { class = \"fuel\", match = 'fuel' }]\n"
+                + LANDMARKS)
+
+    def put_facilities(self, body, version):
+        self.put("facilities.geojsonl", body, etag=f'"facilities-{version}"', query=f"key={KEY}")
+
     def write(self, *parts, languages=("en",)):
         self.region.write_text(f"languages = {json.dumps(languages)}\n\n" + "\n".join(parts), encoding="utf-8")
 
@@ -346,8 +400,8 @@ class Case:
         good(self.prepare())
         good(self.build())
 
-    def ask(self, *points):
-        """The answers of a server on the index, for (lat, lon) or (lat, lon, lang)."""
+    def serve(self):
+        """A server on the index."""
         port = free_port()
         path = self.logs / f"server-{port}.log"
         log = open(path, "w", encoding="utf-8")
@@ -356,9 +410,15 @@ class Case:
         server = Server(proc, port, path, log)
         self.job.servers.append(server)
         server.wait_ready()
+        return server
+
+    def ask(self, *points, more=""):
+        """The answers of a server on the index, for (lat, lon) or (lat, lon, lang).
+        `more` is for the end of every query."""
+        server = self.serve()
         texts = []
         for lat, lon, *lang in points:
-            query = f"lat={lat}&lon={lon}" + "".join(f"&lang={code}" for code in lang)
+            query = f"lat={lat}&lon={lon}" + "".join(f"&lang={code}" for code in lang) + more
             try:
                 texts.append(get(server.url(f"/v1/reverse?{query}"))[1])
             except urllib.error.HTTPError as e:
@@ -378,7 +438,7 @@ class Case:
     def manifest(self):
         """The entries of manifest.json by name."""
         manifest = json.loads((self.db / "manifest.json").read_text(encoding="utf-8"))
-        check(manifest["format"] == 1, f"format {manifest['format']}")
+        check(manifest["format"] == 2, f"format {manifest['format']}")
         return {entry["name"]: entry for entry in manifest["sources"]}
 
     def features(self, name):
@@ -670,6 +730,157 @@ def old_settings(c):
     same(old.localities(BETWEEN), ["Geonna"], "locality from the newer data")
 
 
+def landmarks_full(c):
+    c.put_facilities(lines(*FACILITIES), 1)
+    c.write(c.osm(), c.places(), c.facilities())
+    good(c.prepare())
+    good(c.build())
+
+
+# Each point, and its landmark. The clinic near Kandru has a general name: it
+# counts at the third point, and not at the fourth, which is outside Kandru.
+LANDMARK_AT = [
+    (ROAD, "Acme petrol pump"),
+    (KANDRU, "Kandru Clinic"),
+    (NEAR_KANDRU, "Clinic"),
+    ((9.9385, 9.92), None),
+    (OWNHAM, "Ownham fuel"),
+    (TWINHAM, None),
+    (FERNWICK, None),
+    # Nearer to "Other fuel", which goes because OSM has a fuel station there.
+    ((10.004, 10.0025), "Acme petrol pump"),
+]
+
+
+def landmark_names(answers):
+    return [a.get("landmark", {}).get("name") for a in answers]
+
+
+def landmarks(c):
+    landmarks_full(c)
+    points, names = [p for p, _ in LANDMARK_AT], [name for _, name in LANDMARK_AT]
+    plain, found = c.ask(*points), c.ask(*points, more="&landmark=all")
+    check(not any("landmark" in a for a in plain), f"a landmark that nobody asked for: {plain}")
+    same(landmark_names(found), names, "landmarks")
+    first = dict(found[0]["landmark"])
+    check(210 < first.pop("distance_m") < 225, f"distance: {found[0]}")
+    same(first, {"name": "Acme petrol pump", "class": "fuel", "dataset": "osm"}, "landmark of OSM")
+    same((found[1]["landmark"]["class"], found[1]["landmark"]["dataset"]), ("hospital", "facilities"),
+         "landmark of the other source")
+    same([{k: v for k, v in a.items() if k != "landmark"} for a in found], plain, "the other fields")
+    # The hospital is 610 m away: its class has two entries with different distances.
+    hospital = c.ask(ROAD, OWNHAM, more="&landmark=hospital")
+    same(landmark_names(hospital), ["Testville General Hospital", None], "hospitals")
+    same(landmark_names(c.ask(ROAD, more="&landmark=fuel,hospital")), names[:1], "both classes")
+    same(landmark_names(c.ask(ROAD, more="&landmark=all&admin_only=true")), [None], "areas only")
+    for value in ("", "bank", "fuel,bank", "FUEL"):
+        error = c.ask(ROAD, more=f"&landmark={value}")[0].get("error", "")
+        check('"fuel"' in error and '"hospital"' in error, f"landmark={value!r}: {error!r}")
+
+    server = c.serve()
+    info = json.loads(get(server.url("/v1/info"))[1])["landmarks"]
+    same([(k["name"], k["max_distance_m"]) for k in info["classes"]],
+         [("hospital", 1000.0), ("hospital", 600.0), ("fuel", 500.0)], "classes in /v1/info")
+    same(info["sources"], [{"name": "facilities", "attribution": "Invented facilities"}], "sources in /v1/info")
+
+    def batch(**more):
+        body = {"points": [{"lat": lat, "lon": lon} for lat, lon in points], **more}
+        request = urllib.request.Request(server.url("/v1/reverse/batch"), json.dumps(body).encode(),
+                                         {"content-type": "application/json"})
+        with urllib.request.urlopen(request, timeout=10) as r:
+            return json.load(r)["results"]
+
+    same(batch(), plain, "batch")
+    same(batch(landmark="all"), found, "batch with landmarks")
+    try:
+        batch(landmark="bank")
+        raise Failed("a batch with an unknown class has no error")
+    except urllib.error.HTTPError as e:
+        same(e.code, 400, "status for an unknown class")
+    # The older contract has no landmarks.
+    old = get(server.url(f"/reverse?lat={ROAD[0]}&lon={ROAD[1]}&landmark=all"))[1]
+    check("Test Road" in old and "landmark" not in old, f"legacy answer: {old}")
+    server.stop()
+
+
+def landmark_rules_without_network(c):
+    landmarks_full(c)
+    start = len(c.requests())
+    rules = c.facilities()
+    asked = lambda: landmark_names(c.ask(ROAD, KANDRU, more="&landmark=all"))
+    for what, old, new, expected in [
+        ("distance", "max_distance_km = 0.5", "max_distance_km = 0.1", ["Testville General Hospital", "Kandru Clinic"]),
+        ("name", "'Acme petrol pump'", "'Acme'", ["Acme", "Kandru Clinic"]),
+        ("name pattern", "'^dr\\b'", "'^kandru'", ["Acme petrol pump", None]),
+        # Now OSM has no fuel station, so the one of the other source stays.
+        ("tag", '"amenity=fuel"', '"shop=gas"', ["Other fuel", "Kandru Clinic"]),
+    ]:
+        check(old in rules, f"no {old} in the rules")
+        c.write(c.osm(), c.places(), rules.replace(old, new))
+        good(c.build(**OFFLINE))
+        same(asked(), expected, f"landmarks after another {what}")
+    # Without the rules there is nothing to find, and no class to ask for.
+    c.write(c.osm(), c.places())
+    good(c.build(**OFFLINE))
+    same(asked(), [None, None], "landmarks of an index without them")
+    check("error" in c.ask(ROAD, more="&landmark=fuel")[0], "no error for a class of an index without landmarks")
+    same(c.requests(start), [], "requests")
+
+
+def landmark_mistakes(c):
+    landmarks_full(c)
+    before, rules = c.state(), c.facilities()
+    for old, new, parts in [
+        ("osm_name", "osm_names", ["class \"fuel\"", "osm_names"]),
+        ('"amenity=fuel"', '"surface=paved"', ["class \"fuel\"", "does not hold surface=paved"]),
+        ('name = "fuel"', 'name = "all"', ["class \"all\""]),
+        ('{ class = "fuel"', '{ class = "bank"', ["source \"facilities\"", "bank"]),
+    ]:
+        check(old in rules, f"no {old} in the rules")
+        c.write(c.osm(), c.places(), rules.replace(old, new))
+        bad(c.build(), *parts)
+    # Landmarks need a region file.
+    sources = c.dir / "sources.toml"
+    for text in (rules, rules.split("[landmarks]")[0]):
+        sources.write_text(text, encoding="utf-8")
+        bad(c.script(PBF_URLS=c.url("west.osm.pbf"), SOURCES=sources), "region file")
+    same(c.state(), before, "database and index")
+
+
+def broken_landmark_source(c):
+    landmarks_full(c)
+    before = c.state()
+    run = lambda: c.script(WAYPOST_REGION=c.region, REBUILD=1)
+    school = lines(village(FERNWICK, "Fernwick school", 5))
+    for version, body in enumerate([b"", b"<html></html>\n", b'{"error": "not found"}\n', school], 2):
+        c.put_facilities(body, version)
+        bad(run(), "facilities")
+        same(c.state(), before, f"database and index after the source {body}")
+    # Rules that leave no record: the build fails, and the index stays.
+    index = c.index.read_bytes()
+    rules = c.facilities().replace("match = 'clinic'", "match = 'bank'").replace("match = 'fuel'", "match = 'bank'")
+    c.write(c.osm(), c.places(), rules)
+    bad(c.build(), "facilities", "no usable record")
+    check(c.index.read_bytes() == index, "the failed build changed the index")
+
+
+def older_database(c):
+    """A database without the landmark files is made again, and never read."""
+    c.full()
+    manifest = c.db / "manifest.json"
+    text = manifest.read_text(encoding="utf-8")
+    old = text.replace('"format": 2', '"format": 1')
+    check(old != text, f"no format in {text}")
+    manifest.write_text(old, encoding="utf-8")
+    bad(c.build(), "format 1", "format 2")
+    start = len(c.requests())
+    out = good(c.prepare())
+    check("format 1" in out and "format 2" in out, f"the run does not say why:\n{out}")
+    same(c.requests(start), [("XA.zip", 200), ("places.geojsonl.7z", 200), ("west.osm.pbf", 200)], "requests")
+    good(c.build())
+    same(c.localities(KANDRU), ["Kandru"], "locality")
+
+
 def show(c):
     c.full()
     out = good(c.run(c.command("show"), c.settings()))
@@ -733,6 +944,11 @@ SCENARIOS = [
     ("FR-REG-5.1", rules_without_network),
     ("FR-REG-8.1", old_settings),
     ("FR-REG-9.1", show),
+    ("WP-25 landmarks", landmarks),
+    ("WP-25 rules", landmark_rules_without_network),
+    ("WP-25 mistakes", landmark_mistakes),
+    ("WP-25 broken source", broken_landmark_source),
+    ("WP-25 older database", older_database),
     # Last: it searches what all the scenarios left.
     ("NFR-REG-2", secrets_in_errors),
 ]

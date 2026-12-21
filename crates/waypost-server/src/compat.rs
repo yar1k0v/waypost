@@ -182,6 +182,7 @@ fn parse(
         admin_only: false,
         street_rule: rule,
         house_match: house,
+        landmarks: 0,
     };
     Ok((idx, q))
 }

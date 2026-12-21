@@ -18,12 +18,14 @@ use crate::time::stamp;
 
 /// Raise it when the files change, for example for another OSM filter: the next
 /// prepare run then makes every source new.
-pub const FORMAT: u32 = 1;
+/// 2: with the landmark file of an OSM extract.
+pub const FORMAT: u32 = 2;
 /// The records of a source besides OSM, one GeoJSON feature per line.
 pub const PLACES: &str = "places.geojsonl";
-/// The two files that prep.sh makes from an OSM extract end so.
+/// The files that prep.sh makes from an OSM extract end so.
 pub const STREETS: &str = ".streets.pbf";
 pub const AREAS: &str = ".areas.geojsonseq";
+pub const LANDMARKS: &str = ".landmarks.geojsonseq";
 const MANIFEST: &str = "manifest.json";
 const LOCK: &str = ".lock";
 
@@ -186,7 +188,12 @@ impl Database {
     /// Size of the data of one source, 0 when it cannot be read. Files that
     /// another program put beside the data do not count.
     pub fn bytes(&self, folder: &str) -> u64 {
-        let ours = |name: &str| name == PLACES || name.ends_with(STREETS) || name.ends_with(AREAS);
+        let of_osm = |name: &str| {
+            [STREETS, AREAS, LANDMARKS]
+                .iter()
+                .any(|e| name.ends_with(e))
+        };
+        let ours = |name: &str| name == PLACES || of_osm(name);
         let items = fs::read_dir(self.path(folder)).into_iter().flatten();
         items
             .flatten()

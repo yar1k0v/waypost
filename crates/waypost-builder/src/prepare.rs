@@ -12,7 +12,8 @@ use anyhow::{Context, Result, ensure};
 use crate::build::{Reader, settings};
 use crate::database::{Database, Entry, PLACES};
 use crate::extra;
-use crate::region::{Origin, Region, Wanted};
+use crate::landmarks::OSM_TAGS;
+use crate::region::{Data, Origin, Region, Wanted};
 use crate::sources::Format;
 use crate::time::{http_date, now_rfc3339, rfc3339};
 
@@ -169,9 +170,9 @@ fn prepare(
         }
         Origin::Url(url) => {
             // prep.sh names its files after this one.
-            let to = path.join(match w.source {
-                None => format!("{}.osm.pbf", w.name),
-                Some(_) => "download".to_string(),
+            let to = path.join(match w.data {
+                Data::Osm => format!("{}.osm.pbf", w.name),
+                _ => "download".to_string(),
             });
             eprintln!("source {}: asking {}", w.name, entry.origin);
             let Some(answer) = download(url, known, &to)? else {
@@ -183,19 +184,25 @@ fn prepare(
             to
         }
     };
-    let mut reader = Reader::new(&settings(region));
-    entry.records = match w.source {
-        None => {
-            script(Command::new("prep.sh").arg(&input).arg(&path))?;
+    let mut reader = Reader::new(region, &settings(region));
+    let file_name = w.origin.file_name();
+    entry.records = match w.data {
+        Data::Osm => {
+            script(Command::new("prep.sh").args([&input, &path]).args(OSM_TAGS))?;
             if input.starts_with(&path) {
                 fs::remove_file(&input)?;
             }
             entry.data_date = data_timestamp(&path)?;
             reader.osm(&path)?
         }
-        Some(source) => {
-            store_records(source.format, &w.origin.file_name(), &input, &path)?;
+        Data::Gaps(source) => {
+            store_records(source.format, &file_name, &input, &path)?;
             let n = reader.source(&path, source, 1)?;
+            n.kept + n.skipped
+        }
+        Data::Landmarks(source) => {
+            store_records(Format::Geojson, &file_name, &input, &path)?;
+            let n = reader.landmark_source(&path, source, 1)?;
             n.kept + n.skipped
         }
     };

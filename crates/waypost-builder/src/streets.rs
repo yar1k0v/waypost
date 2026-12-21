@@ -371,7 +371,7 @@ fn valid(lat: i32, lon: i32) -> Option<Point> {
 
 /// Area centroid of a closed ring, or the vertex average for open ways and
 /// degenerate rings.
-fn centroid(pts: &[Point]) -> Point {
+pub fn centroid(pts: &[Point]) -> Point {
     let f = LocalFrame::new(pts[0]);
     let xy: Vec<(f64, f64)> = pts.iter().map(|&p| f.xy(p)).collect();
     if pts.len() >= 4 && pts.first() == pts.last() {

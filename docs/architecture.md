@@ -50,8 +50,8 @@ sequenceDiagram
     J->>B: prepare
     B->>D: lock, read the manifest
     B->>G: GET what is new or changed (fetch.sh)
-    B->>O: tags-filter, add-locations-to-ways, export polygons (prep.sh)
-    O-->>D: streets.pbf, areas.geojsonseq
+    B->>O: tags-filter, add-locations-to-ways, export (prep.sh)
+    O-->>D: streets.pbf, areas.geojsonseq, landmarks.geojsonseq
     B->>D: other sources as GeoJSON lines
     B->>D: read each new source once, then replace the manifest
     J->>B: build
@@ -106,6 +106,7 @@ One lookup reads a few grid cells. No locks: the index is immutable and shared b
 | Houses | Street grid | Nearest address point or interpolated number |
 | Settlement | Admin grid | Nearest `place=*` node when no area names the locality |
 | Other sources | Admin grid | Optional: a village name or a postcode that OSM does not have. See [below](#sources-besides-osm) |
+| Landmark | Admin grid | Only when the request asks for one. See [below](#landmarks) |
 
 Street rule (`street=hybrid`, default): the nearest road names the street, unless a house is closer than every road (a vehicle parked in a yard). Then that house's street and number win. `street=road` always uses the road and takes a house number only from a house on that road.
 
@@ -129,6 +130,16 @@ The region file can add sources that fill gaps: villages without a name, or miss
 - `dataset` in a place or an area is the number of its source: 0 is OSM, 1 is the first entry of `extra` in the metadata. The rule of each source is stored there too.
 - Outlines of these sources are simplified to 15 m. Admin borders are not.
 
+### Landmarks
+
+Optional, from `[landmarks]` in the [region file](region.md#landmarks).
+
+- `prep.sh` keeps every named object with a tag of one fixed list (`OSM_TAGS` in `landmarks.rs`). The classes are chosen from it in `build`, so a new class needs no download. Another list needs a new format of the region database.
+- `build` does all the text work: names, classes, duplicates. The index holds the finished name, the class, the source, and whether the name is a general one. The metadata holds the classes with their distances.
+- A request names the classes it wants. The nearest landmark within the distance of its class wins. Without the parameter the lookup does not touch these sections.
+- A general name such as "Hospital" helps only in its own village. The lookup runs once more at the landmark and compares the villages, for at most 5 landmarks per point.
+- The three sections and the metadata key are optional, so the format stays 4: an older server ignores them, and a newer one accepts an index without them.
+
 ### Distances
 
 Coordinates are `i32` in units of 1e-7 degrees. Distances are metres in a local metric frame centred on the query point; the error stays under 0.5% within 5 km. One distance function serves the whole codebase.
@@ -151,6 +162,7 @@ Coordinates are `i32` in units of 1e-7 degrees. Distances are metres in a local 
 | `nodes`, `ways`, `pieces` | Road geometry; a piece is at most 16 segments of one way |
 | `addrs`, `interps`, `places` | Address points, interpolation ways, settlement and postcode points |
 | `areas`, `area_points`, `area_edges`, `area_cells` | Admin, place and postcode polygons and their per-cell edges |
+| `landmarks` | Optional: point, name, class and source of each landmark |
 | `*_grid`, `*_ids` | Sorted cell tables pointing at record ids |
 
 - Record layouts live in `crates/waypost-core/src/model.rs` and are the file format. A layout change needs a new `FORMAT_VERSION`.

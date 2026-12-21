@@ -1,6 +1,7 @@
-//! The region file of the user: OSM extracts, name languages and the sources
-//! besides OSM. docs/region.md describes every key. The settings of 0.3.1
-//! (`PBF_URLS`, `WAYPOST_LANGS`, `SOURCES`) become the same structure.
+//! The region file of the user: OSM extracts, name languages, the sources
+//! besides OSM and the rules for landmarks. docs/region.md describes every key.
+//! The settings of 0.3.1 (`PBF_URLS`, `WAYPOST_LANGS`, `SOURCES`) become the
+//! same structure.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::database::{file_sha256, hex};
-use crate::sources::{self, Source};
+use crate::landmarks::{self, LandmarkSource, Rules};
+use crate::sources::{self, Format, Source};
 
 const OLD_SETTINGS: [&str; 3] = ["PBF_URLS", "WAYPOST_LANGS", "SOURCES"];
 const OSM_CREDIT: &str = "© OpenStreetMap contributors, ODbL 1.0";
@@ -134,6 +136,9 @@ pub struct Region {
     pub languages: Vec<String>,
     pub osm: Vec<Extract>,
     pub sources: Vec<Source>,
+    /// `[landmarks]`. Without it the index has no landmarks.
+    pub landmarks: Option<Rules>,
+    pub landmark_sources: Vec<LandmarkSource>,
     /// The text the region was read from, for `settings_id`.
     settings: String,
 }
@@ -145,8 +150,16 @@ pub struct Wanted<'a> {
     pub kind: &'static str,
     pub origin: &'a Origin,
     pub credit: Option<&'a str>,
-    /// `None` for an OSM extract.
-    pub source: Option<&'a Source>,
+    pub data: Data<'a>,
+}
+
+/// What the entry holds, which says how to read it.
+#[derive(Clone, Copy)]
+pub enum Data<'a> {
+    Osm,
+    /// Names or postcodes for the gaps of OSM.
+    Gaps(&'a Source),
+    Landmarks(&'a LandmarkSource),
 }
 
 #[derive(Deserialize)]
@@ -157,6 +170,7 @@ struct RegionFile {
     osm: Vec<toml::Table>,
     #[serde(default)]
     source: Vec<toml::Table>,
+    landmarks: Option<toml::Table>,
 }
 
 #[derive(Deserialize)]
@@ -217,8 +231,20 @@ impl Region {
                 .all(|l| !l.is_empty() && !l.contains(char::is_whitespace)),
             "languages: an entry is empty or has a space"
         );
-        let sources = sources::parse(file.source, dir)?;
-        Region::new(languages, osm, sources, text.to_string())
+        let landmarks = file
+            .landmarks
+            .map(|t| landmarks::parse(t, languages.first()));
+        let landmarks = landmarks.transpose().context("[landmarks]")?;
+        let (sources, landmark_sources) = sources::parse(file.source, landmarks.as_ref(), dir)?;
+        Region {
+            languages,
+            osm,
+            sources,
+            landmarks,
+            landmark_sources,
+            settings: text.to_string(),
+        }
+        .checked()
     }
 
     fn from_old_settings(
@@ -256,49 +282,57 @@ impl Region {
             }
             osm.push(Extract { name, origin });
         }
-        let languages = langs.split(',').map(str::to_string).collect();
-        Region::new(languages, osm, sources, settings)
+        Region {
+            languages: langs.split(',').map(str::to_string).collect(),
+            osm,
+            sources,
+            landmarks: None,
+            landmark_sources: Vec::new(),
+            settings,
+        }
+        .checked()
     }
 
-    fn new(
-        languages: Vec<String>,
-        osm: Vec<Extract>,
-        sources: Vec<Source>,
-        settings: String,
-    ) -> Result<Region> {
-        let mut seen: HashSet<&str> = sources.iter().map(|s| s.rule.name.as_str()).collect();
-        for e in &osm {
+    /// No two entries have the same name.
+    fn checked(self) -> Result<Region> {
+        let sources = self.sources.iter().map(|s| s.rule.name.as_str());
+        let landmarks = self.landmark_sources.iter().map(|s| s.name.as_str());
+        let mut seen: HashSet<&str> = sources.chain(landmarks).collect();
+        for e in &self.osm {
             ensure!(
                 seen.insert(&e.name),
                 "osm extract \"{}\": the name is used twice, set `name`",
                 e.name
             );
         }
-        Ok(Region {
-            languages,
-            osm,
-            sources,
-            settings,
-        })
+        Ok(self)
     }
 
-    /// Every entry: the OSM extracts, then the sources, in the order of the file.
+    /// Every entry: the OSM extracts, then the sources that fill gaps, then
+    /// those of landmarks, each in the order of the file.
     pub fn wanted(&self) -> Vec<Wanted<'_>> {
         let osm = self.osm.iter().map(|e| Wanted {
             name: &e.name,
             kind: "osm",
             origin: &e.origin,
             credit: Some(OSM_CREDIT),
-            source: None,
+            data: Data::Osm,
         });
         let sources = self.sources.iter().map(|s| Wanted {
             name: &s.rule.name,
             kind: s.format.as_str(),
             origin: &s.origin,
             credit: s.rule.attribution.as_deref(),
-            source: Some(s),
+            data: Data::Gaps(s),
         });
-        osm.chain(sources).collect()
+        let landmarks = self.landmark_sources.iter().map(|s| Wanted {
+            name: &s.name,
+            kind: Format::Geojson.as_str(),
+            origin: &s.origin,
+            credit: s.attribution.as_deref(),
+            data: Data::Landmarks(s),
+        });
+        osm.chain(sources).chain(landmarks).collect()
     }
 
     /// A hash of all that decides about the index: this program, the settings
@@ -330,8 +364,12 @@ pub fn old_sources(text: &str, dir: &Path) -> Result<Vec<Source>> {
         file.osm.is_empty() && file.languages.is_none(),
         "`[[osm]]` and `languages` need WAYPOST_REGION instead of SOURCES"
     );
+    ensure!(
+        file.landmarks.is_none() && !file.source.iter().any(landmarks::is_source),
+        "landmarks need a region file: set WAYPOST_REGION instead of SOURCES"
+    );
     ensure!(!file.source.is_empty(), "no [[source]] found");
-    sources::parse(file.source, dir)
+    Ok(sources::parse(file.source, None, dir)?.0)
 }
 
 /// The error has the line number, never the text of the line: it can hold an

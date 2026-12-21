@@ -8,6 +8,7 @@ mod areas;
 mod build;
 mod database;
 mod extra;
+mod landmarks;
 mod prepare;
 mod publish;
 mod region;

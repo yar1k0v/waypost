@@ -90,7 +90,7 @@ Details: [docs/architecture.md](docs/architecture.md).
 
 | Endpoint | Returns |
 |---|---|
-| `GET /v1/reverse` | Address of one point |
+| `GET /v1/reverse` | Address of one point, on request with the nearest landmark |
 | `POST /v1/reverse/batch` | Addresses of up to 10,000 points, in input order |
 | `GET /v1/snap` | Nearest road point, with road name, class and maxspeed. An optional `bearing` picks the road the vehicle drives along |
 | `POST /v1/snap/batch` | Up to 10,000 snapped points |

@@ -179,13 +179,13 @@ Measured on Switzerland, OSM data of 2026-11-08:
 
 Set a server memory limit of index size + 256 MB or more.
 
-Builder, for a large region: an extract of 1.7 GB with two more sources. Measured on 4 CPUs (2026-12-21); the disk use is computed from measured sizes.
+Builder, for a large region: an extract of 1.7 GB with two more sources. Measured on 4 CPUs (2026-12-21).
 
 | Item | Value |
 |---|---|
 | Region database | 3.5 GB |
 | Disk, first run | 6.1 GB |
-| Disk, new data for every source while the old index and database are still there | 11.6 GB |
+| Disk, new data for every source while the old index and database are still there | 11.8 GB |
 | Memory | 3.4 GB |
 
 ## Accuracy checks

@@ -9,6 +9,7 @@ use regex::{RegexSet, RegexSetBuilder};
 use serde::Deserialize;
 use waypost_core::format::{EXTRA_MAX_DISTANCE_M, ExtraSource, Fills, UseWhen};
 
+use crate::landmarks::{self, LandmarkSource, Rules};
 use crate::region::{Origin, convert, label};
 
 /// A place or an area holds the number of its source in one byte. 0 is OSM.
@@ -100,34 +101,50 @@ pub struct Source {
     pub rule: ExtraSource,
 }
 
-/// Checks the `[[source]]` entries. A relative `file` starts at `dir`.
-pub fn parse(tables: Vec<toml::Table>, dir: &Path) -> Result<Vec<Source>> {
+/// Checks the `[[source]]` entries: those that fill gaps, and those of
+/// landmarks, which need the `rules`. A relative `file` starts at `dir`.
+pub fn parse(
+    tables: Vec<toml::Table>,
+    rules: Option<&Rules>,
+    dir: &Path,
+) -> Result<(Vec<Source>, Vec<LandmarkSource>)> {
     ensure!(
         tables.len() <= MAX_SOURCES,
         "more than {MAX_SOURCES} sources"
     );
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let (mut sources, mut of_landmarks) = (Vec::new(), Vec::new());
     for (i, table) in tables.into_iter().enumerate() {
         let label = label("source", &table, i);
-        let source = convert(table)
-            .and_then(|e| check(e, dir))
-            .with_context(|| label.clone())?;
-        ensure!(
-            seen.insert(source.rule.name.clone()),
-            "{label}: the name is used twice"
-        );
-        out.push(source);
+        let name = if landmarks::is_source(&table) {
+            let source = landmarks::source(table, rules, dir).with_context(|| label.clone())?;
+            let name = source.name.clone();
+            of_landmarks.push(source);
+            name
+        } else {
+            let source = convert(table).and_then(|e| check(e, dir));
+            let source = source.with_context(|| label.clone())?;
+            let name = source.rule.name.clone();
+            sources.push(source);
+            name
+        };
+        ensure!(seen.insert(name), "{label}: the name is used twice");
     }
-    Ok(out)
+    Ok((sources, of_landmarks))
+}
+
+/// The name of a source, as answers show it.
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c);
+    ensure!(
+        !name.is_empty() && name.chars().all(ok) && name != "osm",
+        "name must use a-z, 0-9, _ and - only, and must not be \"osm\""
+    );
+    Ok(())
 }
 
 fn check(e: Entry, dir: &Path) -> Result<Source> {
-    let name_ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c);
-    ensure!(
-        !e.name.is_empty() && e.name.chars().all(name_ok) && e.name != "osm",
-        "name must use a-z, 0-9, _ and - only, and must not be \"osm\""
-    );
+    check_name(&e.name)?;
     let origin = Origin::new(e.url, e.file, dir)?;
 
     let fixed = match e.format {

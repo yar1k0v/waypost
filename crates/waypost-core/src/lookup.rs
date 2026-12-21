@@ -11,7 +11,8 @@ use std::path::Path;
 use zerocopy::{FromBytes, Immutable, KnownLayout};
 
 use crate::format::{
-    EXTRA_MAX_DISTANCE_M, ExtraSource, Fills, FormatError, IndexFile, Meta, UseWhen,
+    EXTRA_MAX_DISTANCE_M, ExtraSource, Fills, FormatError, IndexFile, LANDMARK_MAX_CLASSES,
+    LANDMARK_MAX_DISTANCE_M, Meta, UseWhen,
 };
 use crate::geo::{LocalFrame, Point, Projection, SCALE, UNITS_PER_HALF_TURN};
 use crate::model::*;
@@ -21,6 +22,8 @@ use crate::pip::crosses;
 pub const MAX_RADIUS_M: f64 = 1_000.0;
 /// Search radius when the caller gives none, in metres.
 pub const DEFAULT_RADIUS_M: f64 = 100.0;
+/// Landmarks with a general name whose village one lookup compares.
+const VILLAGE_CHECKS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +65,13 @@ pub struct Address<'a> {
     pub country: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub country_code: Option<&'a str>,
+}
+
+impl<'a> Address<'a> {
+    /// The smallest settlement in the address.
+    fn village(&self) -> Option<&'a str> {
+        self.suburb.or(self.locality)
+    }
 }
 
 /// Where an answer comes from: the OSM object or the record of another source
@@ -109,6 +119,20 @@ pub struct Answer<'a> {
     pub address: Address<'a>,
     pub display: String,
     pub source: Source<'a>,
+    /// Only when the query asks for landmarks and one is in reach.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub landmark: Option<NearLandmark<'a>>,
+}
+
+/// The landmark nearest to the query.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct NearLandmark<'a> {
+    pub name: &'a str,
+    pub class: &'a str,
+    /// Metres from the query to the landmark's centre.
+    pub distance_m: f64,
+    /// `osm`, or the name of another source.
+    pub dataset: &'a str,
 }
 
 /// Largest difference between a heading and a road, in degrees, when the
@@ -194,6 +218,9 @@ pub struct Query {
     pub admin_only: bool,
     pub street_rule: StreetRule,
     pub house_match: HouseMatch,
+    /// The landmark classes to look for, one bit per position in
+    /// `LandmarkMeta::classes`. 0: no landmark, and no search for one.
+    pub landmarks: u64,
 }
 
 /// How a house is tied to the road that names the street.
@@ -245,17 +272,18 @@ impl StreetRule {
 struct Sec(Range<usize>);
 
 macro_rules! sections {
-    ($($field:ident: $name:expr),* $(,)?) => {
-        struct Secs { $($field: Sec,)* }
-        impl Secs {
-            fn load(f: &IndexFile) -> Result<Secs, FormatError> {
-                Ok(Secs { $($field: Sec(range(f, $name)?),)* })
+    ($secs:ident: $($field:ident: $name:expr),* $(,)?) => {
+        struct $secs { $($field: Sec,)* }
+        impl $secs {
+            fn load(f: &IndexFile) -> Result<$secs, FormatError> {
+                Ok($secs { $($field: Sec(range(f, $name)?),)* })
             }
         }
     };
 }
 
 sections! {
+    Secs:
     strings: sec::STRINGS, names: sec::NAMES, name_alts: sec::NAME_ALTS,
     nodes: sec::NODES, ways: sec::WAYS, pieces: sec::PIECES,
     piece_grid: sec::PIECE_GRID, piece_ids: sec::PIECE_IDS,
@@ -264,6 +292,11 @@ sections! {
     places: sec::PLACES, place_grid: sec::PLACE_GRID, place_ids: sec::PLACE_IDS,
     areas: sec::AREAS, area_points: sec::AREA_POINTS, area_edges: sec::AREA_EDGES,
     area_cells: sec::AREA_CELLS, area_grid: sec::AREA_GRID,
+}
+
+sections! {
+    LandmarkSecs:
+    records: sec::LANDMARKS, grid: sec::LANDMARK_GRID, ids: sec::LANDMARK_IDS,
 }
 
 fn range(f: &IndexFile, name: &str) -> Result<Range<usize>, FormatError> {
@@ -279,6 +312,8 @@ fn range(f: &IndexFile, name: &str) -> Result<Range<usize>, FormatError> {
 pub struct Index {
     file: IndexFile,
     s: Secs,
+    /// Set when the metadata has landmarks.
+    landmarks: Option<LandmarkSecs>,
     street_grid: GridSpec,
     admin_grid: GridSpec,
 }
@@ -305,6 +340,10 @@ impl Index {
     pub fn open(path: impl AsRef<Path>) -> Result<Index, FormatError> {
         let file = IndexFile::open(path)?;
         let s = Secs::load(&file)?;
+        let landmarks = match file.meta().landmarks {
+            Some(_) => Some(LandmarkSecs::load(&file)?),
+            None => None,
+        };
         let idx = Index {
             street_grid: GridSpec {
                 size: file.meta().settings.street_cell,
@@ -314,6 +353,7 @@ impl Index {
             },
             file,
             s,
+            landmarks,
         };
         idx.validate()?;
         Ok(idx)
@@ -435,7 +475,7 @@ impl Index {
         let n_interps = self.view::<Interp>("interps", &self.s.interps)?.len();
         let n_places = self.view::<Place>("places", &self.s.places)?.len();
         // (grid name, grid, id list or None for area cells, records the ids point at)
-        let grids = [
+        let mut grids = vec![
             (
                 "piece_grid",
                 &self.s.piece_grid,
@@ -462,6 +502,33 @@ impl Index {
             ),
             ("area_grid", &self.s.area_grid, None, cells.len()),
         ];
+        if let Some((meta, secs)) = self.meta().landmarks.as_ref().zip(self.landmarks.as_ref()) {
+            let (classes, sources) = (&meta.classes, &meta.sources);
+            if classes.len() > LANDMARK_MAX_CLASSES || sources.len() > u8::MAX as usize {
+                return Err(bad("number of landmark classes or sources"));
+            }
+            for c in classes {
+                if !(c.max_distance_m > 0.0 && c.max_distance_m <= LANDMARK_MAX_DISTANCE_M) {
+                    return Err(bad(&format!("max_distance_m of landmark class {}", c.name)));
+                }
+            }
+            let records = self.view::<Landmark>("landmarks", &secs.records)?;
+            for l in records {
+                if l.name as usize >= n_names
+                    || l.class as usize >= classes.len()
+                    || l.dataset as usize > sources.len()
+                    || Point::from_deg(l.pt.lat_deg(), l.pt.lon_deg()).is_none()
+                {
+                    return Err(bad("landmark"));
+                }
+            }
+            grids.push((
+                "landmark_grid",
+                &secs.grid,
+                Some(("landmark_ids", &secs.ids)),
+                records.len(),
+            ));
+        }
         for (name, sec, ids, n_targets) in grids {
             let g = self.view::<GridCell>(name, sec)?;
             if g.windows(2).any(|w| w[0].key >= w[1].key) {
@@ -932,6 +999,64 @@ impl Index {
         (!nearer).then_some(found)
     }
 
+    /// The nearest landmark of the classes that the query asks for, each within
+    /// the distance of its class. One with a general name counts only in the
+    /// `village` of the point.
+    fn landmark(
+        &self,
+        f: &LocalFrame,
+        q: &Query,
+        village: Option<&str>,
+    ) -> Option<NearLandmark<'_>> {
+        if q.landmarks == 0 {
+            return None;
+        }
+        let secs = self.landmarks.as_ref()?;
+        let meta = self.meta().landmarks.as_ref()?;
+        // How far a class reaches, 0 when it is not asked for.
+        let reach = |class: usize| match (q.landmarks >> class) & 1 {
+            1 => meta.classes[class].max_distance_m,
+            _ => 0.0,
+        };
+        let max_m = (0..meta.classes.len()).map(reach).fold(0.0, f64::max);
+        let records: &[Landmark] = self.v(&secs.records);
+        let mut near: Vec<(f64, &Landmark)> = self
+            .ids_near(&self.admin_grid, &secs.grid, &secs.ids, f.origin(), max_m)
+            .map(|id| &records[id as usize])
+            .map(|l| (f.dist(l.pt), l))
+            .filter(|(d, l)| {
+                let reach = reach(l.class as usize);
+                reach > 0.0 && *d <= reach
+            })
+            .collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut checks = 0;
+        let (dist, l) = near.into_iter().find(|(_, l)| {
+            if l.flags & GENERAL_NAME == 0 {
+                return true;
+            }
+            if village.is_none() || checks == VILLAGE_CHECKS {
+                return false;
+            }
+            checks += 1;
+            let there = self.lookup(&Query {
+                pt: l.pt,
+                landmarks: 0,
+                ..*q
+            });
+            there.address.village() == village
+        })?;
+        Some(NearLandmark {
+            name: self.name(l.name, q.lang)?,
+            class: &meta.classes[l.class as usize].name,
+            distance_m: (dist * 10.0).round() / 10.0,
+            dataset: match l.dataset {
+                OSM => "osm",
+                n => &meta.sources[n as usize - 1].name,
+            },
+        })
+    }
+
     /// Areas containing the point, by exact test against the cell's edges.
     fn areas_at(&self, pt: Point) -> impl Iterator<Item = &Area> {
         let grid: &[GridCell] = self.v(&self.s.area_grid);
@@ -1278,6 +1403,9 @@ impl Index {
         if nearest {
             answer.house_distance_m = house_dist.map(|d| (d * 10.0).round() / 10.0);
         }
+        if kind != MatchKind::None {
+            answer.landmark = self.landmark(&f, q, answer.address.village());
+        }
         answer
     }
 
@@ -1313,6 +1441,7 @@ impl Index {
             house_distance_m: None,
             address: a,
             source,
+            landmark: None,
         }
     }
 
@@ -1370,7 +1499,7 @@ mod tests {
         assert_eq!(interpolate(&it(1, 10, 1), 0.5), 6);
     }
 
-    use crate::format::{BuildSettings, IndexWriter};
+    use crate::format::{BuildSettings, IndexWriter, LandmarkClass, LandmarkCredit, LandmarkMeta};
 
     /// Metres to 1e-7 degree units of latitude.
     const M: i32 = 90;
@@ -1414,6 +1543,18 @@ mod tests {
     fn try_world(
         dir: &Path,
         extra: Vec<ExtraSource>,
+        change: impl FnOnce(&mut Vec<Place>, &mut Vec<Area>, &mut dyn FnMut(&str) -> NameId),
+    ) -> Result<Index, FormatError> {
+        full_world(dir, extra, None, change)
+    }
+
+    /// Metres north, name, class, dataset and flags.
+    type TestLandmark = (i32, &'static str, u8, u8, u8);
+
+    fn full_world(
+        dir: &Path,
+        extra: Vec<ExtraSource>,
+        landmarks: Option<(LandmarkMeta, &[TestLandmark])>,
         change: impl FnOnce(&mut Vec<Place>, &mut Vec<Area>, &mut dyn FnMut(&str) -> NameId),
     ) -> Result<Index, FormatError> {
         let (lat0, lon0) = (deg(43.0), deg(76.0));
@@ -1557,6 +1698,27 @@ mod tests {
 
         let path = dir.join("w.wpi");
         let mut w = IndexWriter::create(&path).unwrap();
+        let landmarks = landmarks.map(|(meta, list)| {
+            let mut g = GridBuilder::default();
+            let mut records = Vec::new();
+            for (i, &(north_m, name, class, dataset, flags)) in list.iter().enumerate() {
+                let pt = at(north_m, 0);
+                g.insert(ag.key_of(pt), i as u32);
+                records.push(Landmark {
+                    pt,
+                    name: names.add(strings.add(name), &[]),
+                    class,
+                    dataset,
+                    flags,
+                    _pad: 0,
+                });
+            }
+            let (grid, ids) = g.finish();
+            w.add(sec::LANDMARKS, &records).unwrap();
+            w.add(sec::LANDMARK_GRID, &grid).unwrap();
+            w.add(sec::LANDMARK_IDS, &ids).unwrap();
+            meta
+        });
         w.add(sec::NODES, &nodes).unwrap();
         w.add(sec::WAYS, &ways).unwrap();
         w.add(sec::PIECES, &pieces).unwrap();
@@ -1582,6 +1744,7 @@ mod tests {
         w.finish(Meta {
             data_date: Some("2026-11-08T21:21:00Z".into()),
             extra,
+            landmarks,
             settings,
             ..Default::default()
         })
@@ -1600,6 +1763,190 @@ mod tests {
             admin_only: false,
             street_rule: StreetRule::Hybrid,
             house_match: HouseMatch::Exact,
+            landmarks: 0,
+        }
+    }
+
+    /// The world with landmarks of the classes fuel (0), and hospital with a
+    /// long (1) and a short distance (2). Dataset 1 is "facilities".
+    fn landmarks(
+        dir: &Path,
+        list: &[TestLandmark],
+        change: impl FnOnce(&mut Vec<Place>, &mut Vec<Area>, &mut dyn FnMut(&str) -> NameId),
+    ) -> Index {
+        let class = |name: &str, max_distance_m| LandmarkClass {
+            name: name.into(),
+            max_distance_m,
+        };
+        let meta = LandmarkMeta {
+            classes: vec![
+                class("fuel", 500.0),
+                class("hospital", 1_000.0),
+                class("hospital", 300.0),
+            ],
+            sources: vec![LandmarkCredit {
+                name: "facilities".into(),
+                attribution: None,
+            }],
+        };
+        full_world(dir, vec![], Some((meta, list)), change).unwrap()
+    }
+
+    /// The name of the landmark in the answer for a point.
+    fn landmark_at(idx: &Index, north_m: i32, landmarks: u64) -> Option<String> {
+        let q = Query {
+            landmarks,
+            ..query(idx, north_m, 0)
+        };
+        idx.lookup(&q).landmark.map(|l| l.name.to_string())
+    }
+
+    #[test]
+    fn wp_25_4_the_nearest_landmark_within_the_limit_of_its_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let far = -2_000_000;
+        let list = [
+            (400, "Pump", 0, 1, 0),
+            (-350, "Small hospital", 2, 0, 0),
+            (-900, "General hospital", 1, 0, 0),
+            (far, "Lost pump", 0, 0, 0),
+        ];
+        let idx = landmarks(dir.path(), &list, |_, _, _| {});
+        let at = |north_m, asked| landmark_at(&idx, north_m, asked);
+        let (fuel, hospital, all) = (0b001, 0b110, u64::MAX);
+        assert_eq!(at(0, all).as_deref(), Some("Pump"));
+        // The small one is nearer, but 350 m is too far for its class.
+        assert_eq!(at(0, hospital).as_deref(), Some("General hospital"));
+        assert_eq!(at(-100, all).as_deref(), Some("Small hospital"));
+        assert_eq!(at(-100, 0b010).as_deref(), Some("General hospital"));
+        assert_eq!(at(-200, fuel), None);
+        assert_eq!(at(950, all), None);
+
+        // Only the new field differs, and it is not there when nobody asks.
+        let q = query(&idx, 0, 0);
+        let without = serde_json::to_value(idx.lookup(&q)).unwrap();
+        assert!(without.get("landmark").is_none());
+        let asked = Query {
+            landmarks: all,
+            ..q
+        };
+        let mut with = serde_json::to_value(idx.lookup(&asked)).unwrap();
+        let landmark = with.as_object_mut().unwrap().remove("landmark").unwrap();
+        assert_eq!(with, without);
+        let distance_m = landmark["distance_m"].as_f64().unwrap();
+        assert!((distance_m - 400.3).abs() < 0.2, "{distance_m}");
+        assert_eq!(
+            landmark,
+            serde_json::json!({
+                "name": "Pump",
+                "class": "fuel",
+                "distance_m": distance_m,
+                "dataset": "facilities",
+            })
+        );
+        let areas_only = Query {
+            admin_only: true,
+            ..asked
+        };
+        assert_eq!(idx.lookup(&areas_only).landmark, None);
+        // No address, so no landmark.
+        let nowhere = Query {
+            landmarks: all,
+            ..query(&idx, far, 0)
+        };
+        let a = idx.lookup(&nowhere);
+        assert_eq!((a.kind, a.landmark), (MatchKind::None, None));
+
+        let old = tempfile::tempdir().unwrap();
+        assert_eq!(landmark_at(&world(old.path()), 0, all), None);
+    }
+
+    #[test]
+    fn wp_25_5_a_general_name_counts_in_its_own_village_only() {
+        // Two parts of the city, 1 km from each other.
+        let villages =
+            |places: &mut Vec<Place>, _: &mut Vec<Area>, name: &mut dyn FnMut(&str) -> NameId| {
+                for (north_m, text) in [(5_000, "South"), (6_000, "North")] {
+                    let mut pt = places[0].pt;
+                    pt.lat = deg(43.0) + north_m * M;
+                    places.push(Place {
+                        pt,
+                        name: name(text),
+                        kind: PlaceKind::Neighbourhood as u8,
+                        ..places[0]
+                    });
+                }
+            };
+        let ask = |list: &[TestLandmark], north_m| {
+            let dir = tempfile::tempdir().unwrap();
+            let idx = landmarks(dir.path(), list, villages);
+            landmark_at(&idx, north_m, u64::MAX)
+        };
+        let general = |north_m| (north_m, "Hospital", 1, 0, GENERAL_NAME);
+        // 5,350 is in South, 5,600 in North.
+        assert_eq!(ask(&[general(5_600)], 5_350), None);
+        assert_eq!(ask(&[general(5_600)], 5_650).as_deref(), Some("Hospital"));
+        assert_eq!(ask(&[general(5_050)], 5_350).as_deref(), Some("Hospital"));
+        // A name of its own counts everywhere, also behind a general one.
+        let own = (5_700, "Example hospital", 1, 0, 0);
+        assert_eq!(
+            ask(&[general(5_600), own], 5_350).as_deref(),
+            Some("Example hospital")
+        );
+        // At most five villages are compared.
+        let mut list: Vec<TestLandmark> = (0..4).map(|i| general(5_600 + i)).collect();
+        list.push(general(5_050));
+        assert_eq!(ask(&list, 5_350).as_deref(), Some("Hospital"));
+        list.push(general(5_590));
+        assert_eq!(ask(&list, 5_350), None);
+        list.push((5_000, "Example hospital", 1, 0, 0));
+        assert_eq!(ask(&list, 5_350).as_deref(), Some("Example hospital"));
+    }
+
+    #[test]
+    fn wp_25_8_damaged_landmarks_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = [(400, "Pump", 0, 1, 0), (-350, "Hospital", 2, 0, 0)];
+        drop(landmarks(dir.path(), &list, |_, _, _| {}));
+        let good = std::fs::read(dir.path().join("w.wpi")).unwrap();
+        let sections = {
+            let file = IndexFile::open(dir.path().join("w.wpi")).unwrap();
+            file.meta().sections.clone()
+        };
+        let path = dir.path().join("damaged.wpi");
+        let opens = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            Index::open(&path).is_ok()
+        };
+        assert!(opens(&good));
+        // Section, position in its first record, and the bytes to put there.
+        let max = [0xff_u8; 8];
+        for (name, at, bytes) in [
+            (sec::LANDMARKS, 0, &i32::MAX.to_le_bytes()[..]),
+            (sec::LANDMARKS, 8, &max[..4]),
+            (sec::LANDMARKS, 12, &[3][..]),
+            (sec::LANDMARKS, 13, &[2][..]),
+            (sec::LANDMARK_IDS, 0, &[2][..]),
+            (sec::LANDMARK_GRID, 8, &max[..]),
+            (sec::LANDMARK_GRID, 16, &max[..4]),
+        ] {
+            let section = sections.iter().find(|s| s.name == name).unwrap();
+            let start = section.offset as usize + at;
+            let mut bad = good.clone();
+            bad[start..start + bytes.len()].copy_from_slice(bytes);
+            assert!(!opens(&bad), "{name} at {at}");
+        }
+        // The same in the metadata. The length stays.
+        for (from, to) in [
+            ("\"landmark_ids\"", "\"landmark_idz\""),
+            ("\"max_distance_m\":500.0", "\"max_distance_m\":-50.0"),
+            ("\"max_distance_m\":300.0", "\"max_distance_m\":3e300"),
+        ] {
+            let find = |w: &[u8]| w == from.as_bytes();
+            let start = good.windows(from.len()).position(find).unwrap();
+            let mut bad = good.clone();
+            bad[start..start + to.len()].copy_from_slice(to.as_bytes());
+            assert!(!opens(&bad), "{to}");
         }
     }
 

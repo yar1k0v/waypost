@@ -249,13 +249,13 @@ pub fn geonames_records(input: impl BufRead, format: Format, out: &mut impl Writ
     Ok(())
 }
 
-fn point(lat: Option<f64>, lon: Option<f64>) -> Option<Point> {
+pub fn point(lat: Option<f64>, lon: Option<f64>) -> Option<Point> {
     Point::from_deg(lat?, lon?)
 }
 
 /// A property as text. Codes are often numbers, and some tools write 1000 as
 /// 1000.0. A number that is not whole is no code.
-fn text(v: &Value) -> Option<Cow<'_, str>> {
+pub fn text(v: &Value) -> Option<Cow<'_, str>> {
     match v {
         Value::String(s) => Some(s.into()),
         Value::Number(n) if n.is_u64() || n.is_i64() => Some(n.to_string().into()),
@@ -282,7 +282,7 @@ fn usable(source: &Source, raw: &str) -> Option<String> {
 
 /// A name without its notes, such as `(CT)`, `(Part)` or `*`, and not in
 /// capitals only. `None` when fewer than two letters are left.
-fn clean(s: &str) -> Option<String> {
+pub fn clean(s: &str) -> Option<String> {
     let mut s = s.trim();
     loop {
         let cut = match s.strip_suffix(')').and_then(|r| r.rfind('(')) {

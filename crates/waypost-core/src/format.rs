@@ -114,6 +114,36 @@ pub enum UseWhen {
 /// The longest `max_distance_m` an index may hold.
 pub const EXTRA_MAX_DISTANCE_M: f64 = 50_000.0;
 
+/// What the index says about its landmarks. An index without them has no
+/// landmark sections, and an older server does not read them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LandmarkMeta {
+    /// A name may repeat with another distance.
+    pub classes: Vec<LandmarkClass>,
+    /// Sources of landmarks besides OSM.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<LandmarkCredit>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LandmarkClass {
+    pub name: String,
+    /// A landmark of this class counts up to this distance.
+    pub max_distance_m: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct LandmarkCredit {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
+}
+
+/// A query asks for classes with one bit each.
+pub const LANDMARK_MAX_CLASSES: usize = 64;
+/// The longest `max_distance_m` of a class.
+pub const LANDMARK_MAX_DISTANCE_M: f64 = 1_000.0;
+
 /// Index metadata, stored as JSON at the end of the file.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 pub struct Meta {
@@ -129,6 +159,8 @@ pub struct Meta {
     /// Sources besides OSM, in the order the lookup asks them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<ExtraSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landmarks: Option<LandmarkMeta>,
     pub sections: Vec<SectionInfo>,
 }
 

@@ -9,9 +9,10 @@ use waypost_core::format::{BuildSettings, IndexWriter, Meta};
 use waypost_core::model::sec;
 
 use crate::areas::Areas;
-use crate::database::{AREAS, Database, PLACES, STREETS};
+use crate::database::{AREAS, Database, LANDMARKS, PLACES, STREETS};
 use crate::extra::{self, Counts};
-use crate::region::Region;
+use crate::landmarks::{LandmarkSource, Landmarks};
+use crate::region::{Data, Region};
 use crate::sources::Source;
 use crate::streets::Streets;
 use crate::time::now_rfc3339;
@@ -30,17 +31,21 @@ pub fn settings(region: &Region) -> BuildSettings {
 }
 
 /// Reads the files of the region database into the tables of an index.
-pub struct Reader {
+pub struct Reader<'a> {
     st: Streets,
     ar: Areas,
+    /// Set when the region file has rules for landmarks.
+    landmarks: Option<Landmarks<'a>>,
     tables: Tables,
 }
 
-impl Reader {
-    pub fn new(settings: &BuildSettings) -> Reader {
+impl<'a> Reader<'a> {
+    pub fn new(region: &'a Region, settings: &BuildSettings) -> Reader<'a> {
+        let rules = region.landmarks.as_ref();
         Reader {
             st: Streets::new(settings),
             ar: Areas::new(settings),
+            landmarks: rules.map(|r| Landmarks::new(r, settings)),
             tables: Tables {
                 langs: settings.langs.clone(),
                 ..Tables::default()
@@ -48,7 +53,8 @@ impl Reader {
         }
     }
 
-    /// Reads one OSM extract. Returns the number of records read so far.
+    /// Reads one OSM extract. Returns the number of records read so far, without
+    /// the landmarks: how many there are depends on the rules.
     pub fn osm(&mut self, dir: &Path) -> Result<u64> {
         self.st
             .read(&file_with_ending(dir, STREETS)?, &mut self.tables)
@@ -56,6 +62,11 @@ impl Reader {
         self.ar
             .read(&file_with_ending(dir, AREAS)?, &mut self.tables)
             .context("reading areas")?;
+        if let Some(landmarks) = &mut self.landmarks {
+            landmarks
+                .read_osm(&file_with_ending(dir, LANDMARKS)?)
+                .context("reading landmarks")?;
+        }
         Ok(self.st.records() + self.ar.records())
     }
 
@@ -70,6 +81,17 @@ impl Reader {
             &mut self.ar,
             &mut self.tables,
         )
+    }
+
+    /// Reads a source of landmarks. `dataset` is its number among these sources.
+    pub fn landmark_source(
+        &mut self,
+        dir: &Path,
+        source: &LandmarkSource,
+        dataset: u8,
+    ) -> Result<Counts> {
+        let landmarks = self.landmarks.as_mut().context("no rules for landmarks")?;
+        landmarks.read_source(open(&dir.join(PLACES))?, source, dataset)
     }
 }
 
@@ -94,34 +116,44 @@ pub fn run(region: &Region, dir: &Path, out: &Path, settings: BuildSettings) -> 
         found.push((w, entry));
     }
 
-    let mut reader = Reader::new(&settings);
-    let (mut sources, mut dates, mut dataset) = (Vec::new(), Vec::new(), 0);
+    let mut reader = Reader::new(region, &settings);
+    let (mut sources, mut dates) = (Vec::new(), Vec::new());
+    let (mut dataset, mut landmark_dataset) = (0, 0);
     for (w, entry) in found {
         let path = db.path(&entry.folder);
-        match w.source {
-            None => {
+        let n = match w.data {
+            Data::Osm => {
                 reader.osm(&path).with_context(|| w.label())?;
                 sources.push(format!("{}.osm.pbf", w.name));
                 dates.extend(entry.data_date.clone());
                 eprintln!("[{:>6.1}s] read {}", t0.elapsed().as_secs_f64(), w.name);
+                continue;
             }
-            Some(source) => {
+            Data::Gaps(source) => {
                 dataset += 1;
-                let n = reader
-                    .source(&path, source, dataset)
-                    .with_context(|| w.label())?;
-                eprintln!(
-                    "[{:>6.1}s] read source {}: {} records, skipped {}",
-                    t0.elapsed().as_secs_f64(),
-                    w.name,
-                    n.kept,
-                    n.skipped
-                );
+                reader.source(&path, source, dataset)
             }
-        }
+            Data::Landmarks(source) => {
+                landmark_dataset += 1;
+                reader.landmark_source(&path, source, landmark_dataset)
+            }
+        };
+        let n = n.with_context(|| w.label())?;
+        eprintln!(
+            "[{:>6.1}s] read source {}: {} records, skipped {}",
+            t0.elapsed().as_secs_f64(),
+            w.name,
+            n.kept,
+            n.skipped
+        );
     }
 
-    let Reader { st, mut ar, tables } = reader;
+    let Reader {
+        st,
+        mut ar,
+        landmarks,
+        mut tables,
+    } = reader;
     let mut w = IndexWriter::create(out)?;
     st.write(&mut w)?;
     eprintln!(
@@ -135,10 +167,19 @@ pub fn run(region: &Region, dir: &Path, out: &Path, settings: BuildSettings) -> 
         "[{:>6.1}s] areas written: {area_summary}",
         t0.elapsed().as_secs_f64()
     );
+    if let Some(landmarks) = landmarks {
+        landmarks.write(&mut w, &mut tables)?;
+        eprintln!(
+            "[{:>6.1}s] landmarks written: {}",
+            t0.elapsed().as_secs_f64(),
+            landmarks.summary()
+        );
+    }
     w.add(sec::NAMES, &tables.names.names)?;
     w.add(sec::NAME_ALTS, &tables.names.alts)?;
     w.add_bytes(sec::STRINGS, &tables.strings.into_bytes())?;
     dates.sort();
+    let rules = region.landmarks.as_ref();
     let meta = Meta {
         builder_version: env!("CARGO_PKG_VERSION").to_string(),
         built_at: now_rfc3339(),
@@ -146,6 +187,7 @@ pub fn run(region: &Region, dir: &Path, out: &Path, settings: BuildSettings) -> 
         data_date: dates.pop(),
         settings,
         extra: region.sources.iter().map(|s| s.rule.clone()).collect(),
+        landmarks: rules.map(|r| r.meta(&region.landmark_sources)),
         ..Default::default()
     };
     let path = w.finish(meta)?;

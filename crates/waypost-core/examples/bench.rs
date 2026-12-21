@@ -34,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_only: false,
         street_rule: StreetRule::Hybrid,
         house_match: HouseMatch::Exact,
+        landmarks: 0,
     };
     // One pass to warm caches, one measured pass.
     for &pt in &pts {

@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use clap::Parser;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use waypost_core::format::FormatError;
+use waypost_core::format::{FormatError, LandmarkMeta};
 use waypost_core::geo::Point;
 use waypost_core::lookup::{
     self, Answer, DEFAULT_BEARING_TOL_DEG, Heading, Index, MAX_RADIUS_M, Snapped,
@@ -208,6 +208,33 @@ fn street_rule(v: Option<&str>) -> Result<lookup::StreetRule, String> {
     }
 }
 
+/// The landmark classes of a `landmark` parameter, one bit per class of the
+/// index. `all` also fits an index without landmarks: its answers have none.
+fn landmarks(known: Option<&LandmarkMeta>, v: Option<&str>) -> Result<u64, String> {
+    let v = match v {
+        None => return Ok(0),
+        Some("all") => return Ok(u64::MAX),
+        Some(v) => v,
+    };
+    let classes = known.map_or(&[][..], |k| &k.classes);
+    let mut asked = 0;
+    for name in v.split(',').map(str::trim) {
+        // A name can stand for several classes with different distances.
+        let of_name = (0..classes.len()).filter(|&i| classes[i].name == name);
+        let bits = of_name.fold(0, |bits, i| bits | (1 << i));
+        if bits == 0 {
+            let mut names: Vec<&str> = classes.iter().map(|c| c.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            return Err(format!(
+                "landmark must be all or classes of this index, not {name:?}; available: {names:?}"
+            ));
+        }
+        asked |= bits;
+    }
+    Ok(asked)
+}
+
 /// `roads=vehicle` (default) skips pedestrian ways; `roads=all` keeps them.
 fn vehicle_only(v: Option<&str>) -> Result<bool, String> {
     match v {
@@ -261,6 +288,7 @@ pub struct ReverseParams {
     admin_only: bool,
     street: Option<String>,
     house: Option<String>,
+    landmark: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +325,7 @@ pub struct BatchRequest {
     admin_only: bool,
     street: Option<String>,
     house: Option<String>,
+    landmark: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -482,6 +511,8 @@ async fn reverse(State(st): St, q: Result<Query<ReverseParams>, QueryRejection>)
             admin_only: p.admin_only,
             street_rule: rule,
             house_match: house,
+            landmarks: landmarks(idx.meta().landmarks.as_ref(), p.landmark.as_deref())
+                .map_err(bad)?,
         };
         Ok(Json(timed(&st.metrics, OpKind::Reverse, || idx.lookup(&q))).into_response())
     };
@@ -506,6 +537,8 @@ async fn batch(State(st): St, b: Result<Json<BatchRequest>, JsonRejection>) -> R
             admin_only: req.admin_only,
             street_rule: rule,
             house_match: house,
+            landmarks: landmarks(idx.meta().landmarks.as_ref(), req.landmark.as_deref())
+                .map_err(bad)?,
         };
         Ok((req.points, ReverseOp(q)))
     };
@@ -918,6 +951,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
+    use waypost_core::format::LandmarkClass;
 
     fn router(draining: bool) -> Router {
         app(Arc::new(AppState {
@@ -1006,6 +1040,36 @@ mod tests {
             let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
             assert!(v["error"].is_string(), "{u}: {v}");
         }
+    }
+
+    #[test]
+    fn landmark_takes_all_or_classes_of_the_index() {
+        let class = |name: &str, max_distance_m| LandmarkClass {
+            name: name.into(),
+            max_distance_m,
+        };
+        let known = LandmarkMeta {
+            classes: vec![
+                class("hospital", 1000.0),
+                class("fuel", 500.0),
+                class("hospital", 500.0),
+            ],
+            sources: vec![],
+        };
+        let ask = |v| landmarks(Some(&known), v);
+        assert_eq!(ask(None), Ok(0));
+        assert_eq!(ask(Some("all")), Ok(u64::MAX));
+        assert_eq!(ask(Some("fuel")), Ok(0b010));
+        assert_eq!(ask(Some("fuel, hospital")), Ok(0b111));
+        for v in ["", "bank", "fuel,", "fuel,bank", "Fuel", "all,fuel"] {
+            let e = ask(Some(v)).unwrap_err();
+            assert!(e.contains(r#"["fuel", "hospital"]"#), "{v}: {e}");
+        }
+        // An index without landmarks.
+        assert_eq!(landmarks(None, None), Ok(0));
+        assert_eq!(landmarks(None, Some("all")), Ok(u64::MAX));
+        assert!(landmarks(None, Some("fuel")).is_err());
+        assert!(landmarks(None, Some("")).is_err());
     }
 
     #[tokio::test]

@@ -20,3 +20,12 @@ url = "https://download.geofabrik.de/<continent>/<country>-latest.osm.pbf"
 # [source.fields]
 # name = ["<property with the name>"]
 # id = "<property with a number>"
+
+# Optional: name the nearest landmark in answers to requests with landmark=all.
+# [landmarks]
+#
+# [[landmarks.class]]
+# name = "fuel"
+# osm = ["amenity=fuel"]
+# osm_name = ["brand", "name"]
+# max_distance_km = 0.5
